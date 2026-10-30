@@ -2159,6 +2159,7 @@ async function removeWorktree(label: string, base: string, dir: string) {
 			log(`WARN worktree remove failed for ${T(label)} (left on disk): ${r.stderr.trim()}`)
 			return
 		}
+		log(`worktree remove ${dir} done`)
 	}
 	// If that was the repo's last worktree, remove the now-empty `<repo>-worktrees` folder so
 	// it doesn't linger. Best-effort: skip (don't throw) if it's gone or not actually empty.
