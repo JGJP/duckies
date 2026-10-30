@@ -7,5 +7,12 @@
 	// `#` comment/note lines (prompts aren't a comment/string scope, so they're never checked).
 	// Those notes are URLs, names, and shorthand, so turn spell check off for the syntax to keep
 	// them squiggle-free.
-	"spell_check": false
+	"spell_check": false,
+
+	// Pop the completion panel the instant a macro (`@`) or widget (`&`) sigil is typed, so the
+	// name list shows without waiting for the first letter. Labels complete on word chars (the
+	// default trigger), so they need no entry here. See on_query_completions in duckies_reveal.py.
+	"auto_complete_triggers": [
+		{ "selector": "source.duckies", "characters": "@&" }
+	]
 }

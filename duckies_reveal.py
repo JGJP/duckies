@@ -11,6 +11,9 @@ Installed into Packages/User by setup.ts (alongside duckies.sublime-syntax); Sub
 auto-loads any *.py there. The command palette entry lives in duckies.sublime-commands.
 """
 
+import os
+import re
+
 import sublime
 import sublime_plugin
 
@@ -114,3 +117,121 @@ class DuckiesRevealCommand(sublime_plugin.TextCommand):
 
     def is_visible(self):
         return _is_duckies(self.view)
+
+
+# ---------------------------------------------------------------- autocomplete
+#
+# Offer the names duckies resolves at runtime as you type: `@` → macros, `&`/`&&` →
+# widgets, and a bare word at a header position → labels (alias keys plus the `~/_dev`
+# repos a bare name resolves to). The sources are the same per-machine config files
+# duckies.ts reads, honouring the same env overrides, so completions always match what
+# the supervisor would actually resolve. Files are tiny and re-read only when their
+# mtime changes (`_cached`), so completing on every keystroke stays cheap.
+
+
+def _config_dir():
+    return os.environ.get("DUCKIES_CONFIG_DIR") or os.path.expanduser("~/.config/duckies")
+
+
+def _macros_file():
+    return os.environ.get("DUCKIES_MACROS") or os.path.join(_config_dir(), "macros.yaml")
+
+
+def _widgets_file():
+    return os.environ.get("DUCKIES_WIDGETS") or os.path.join(_config_dir(), "widgets.yaml")
+
+
+def _aliases_file():
+    return os.environ.get("DUCKIES_ALIASES") or os.path.join(_config_dir(), "aliases.yaml")
+
+
+def _dev_dir():
+    return os.environ.get("DUCKIES_DEV_DIR") or os.path.expanduser("~/_dev")
+
+
+_cache = {}
+
+
+def _cached(key, path, load):
+    # Re-run `load` only when `path`'s mtime changes; cache the result per key.
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        mtime = None
+    hit = _cache.get(key)
+    if hit is not None and hit[0] == mtime:
+        return hit[1]
+    value = load(path) if mtime is not None else []
+    _cache[key] = (mtime, value)
+    return value
+
+
+def _top_keys(path):
+    # The column-0 `name:` keys of a YAML mapping — macros/widgets/aliases are all flat
+    # top-level maps, so a dependency-free line scan suffices (Sublime ships no PyYAML).
+    keys = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^([^\s#][^:]*):(?:\s|$)", line)
+                if m:
+                    keys.append(m.group(1).strip())
+    except OSError:
+        pass
+    return keys
+
+
+def _dev_repos(path):
+    try:
+        return [n for n in os.listdir(path) if not n.startswith(".") and os.path.isdir(os.path.join(path, n))]
+    except OSError:
+        return []
+
+
+def _macros():
+    return _cached("macros", _macros_file(), _top_keys)
+
+
+def _widgets():
+    return _cached("widgets", _widgets_file(), _top_keys)
+
+
+def _labels():
+    # Alias keys plus `~/_dev` repo names — exactly what resolveTarget maps a bare header to.
+    seen, out = set(), []
+    for name in _cached("aliases", _aliases_file(), _top_keys) + _cached("dev", _dev_dir(), _dev_repos):
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out
+
+
+def _item(name, kind, annotation):
+    return sublime.CompletionItem(name, annotation=annotation, completion=name, kind=kind)
+
+
+class DuckiesCompletions(sublime_plugin.EventListener):
+    MACRO_KIND = (sublime.KIND_ID_FUNCTION, "@", "Macro")
+    WIDGET_KIND = (sublime.KIND_ID_NAMESPACE, "&", "Widget")
+    LABEL_KIND = (sublime.KIND_ID_VARIABLE, "#", "Label")
+
+    def on_query_completions(self, view, prefix, locations):
+        if not _is_duckies(view):
+            return None
+        point = locations[0]
+        line = view.line(point)
+        head = view.substr(sublime.Region(line.begin(), point)).lstrip("\t")
+        # A leading reveal `!` / sleep `?` sits before the sigil — step past one.
+        if head[:1] in "!?":
+            head = head[1:]
+        if head.startswith("@"):
+            items = [_item(n, self.MACRO_KIND, "macro") for n in _macros()]
+            return (items, sublime.INHIBIT_WORD_COMPLETIONS)
+        if head.startswith("&"):
+            items = [_item(n, self.WIDGET_KIND, "widget") for n in _widgets()]
+            return (items, sublime.INHIBIT_WORD_COMPLETIONS)
+        # A header/worktree label: a bare word (no sigil, no path separator) at the start
+        # of the line's content. Don't inhibit word completions — a header can be any new name.
+        if re.match(r"^[\w.\-]*$", head):
+            return [_item(n, self.LABEL_KIND, "label") for n in _labels()]
+        return None
