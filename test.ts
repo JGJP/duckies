@@ -1485,6 +1485,8 @@ check(
 	const bw = bang.sessions[0].widgets[0]
 	check('a leading `!` on a widget sets bang and keeps a clean call', bw.bang === true && bw.once === true && bw.call === '&pr')
 	check('running a bang widget rewrites the line without the `!`', applyOps(bang.lines, buildWidgetOps(bang.sessions, bang.lines, new Map([[bw, 'done']]))).join('\n') === 'repo\n\t&pr: done\n')
+	// Until the refresh returns, the `!` stays on the line (with the stale output) — it's in keepBang.
+	check('a pending bang widget keeps the `!` on the line', applyOps(bang.lines, buildWidgetOps(bang.sessions, bang.lines, new Map([[bw, 'old']]), new Set([bw]))).join('\n') === 'repo\n\t!&pr: old\n')
 	check('a plain widget has no bang', s1.widgets[0].bang === false)
 
 	// An undefined `&name` (no `!`) is left to normal parsing (it becomes a worktree container),

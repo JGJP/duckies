@@ -482,7 +482,8 @@ export interface Session {
 // preserves the once/live sigil, name and args. The tick reruns a live (`&&`) widget's commands
 // every `interval` ms; a one-shot (`&`) widget runs a single time and is never rerun after.
 // `bang` records a leading `!` (`!&pr`): a one-shot "refresh now" that forces a single run this
-// tick regardless of the gate. It's consumed by the rewrite — `call` is clean, so the `!` is gone.
+// tick regardless of the gate. The `!` stays on the line until that run returns (tracked by
+// `widgetBang`), then the clean `call` consumes it — so `!` reads as "refreshing" until the result.
 export interface WidgetItem {
 	name: string
 	args: string[]
@@ -1130,7 +1131,11 @@ export function widgetOutput(item: WidgetItem, lines: string[]): string[] {
 // `| ` block below and the line reverts to a bare `&name`. Reconciles both the widget line and the
 // block, and emits nothing when the display is already what it should be (so an unchanged widget
 // never rewrites the file). Pure, so it's unit-testable.
-export function buildWidgetOps(sessions: Session[], lines: string[], outputs: Map<WidgetItem, string>): Op[] {
+// `keepBang` holds the widgets whose leading `!` must stay on the line this tick — a refresh-now
+// that's been launched but hasn't returned yet. Their line keeps the `!` prefix (and its stale
+// output) until the background run lands, at which point the tick drops them from the set and the
+// clean `w.call` consumes the `!`.
+export function buildWidgetOps(sessions: Session[], lines: string[], outputs: Map<WidgetItem, string>, keepBang: Set<WidgetItem> = new Set()): Op[] {
 	const ops: Op[] = []
 	for (const s of sessions) {
 		for (const w of s.widgets) {
@@ -1138,7 +1143,8 @@ export function buildWidgetOps(sessions: Session[], lines: string[], outputs: Ma
 			const raw = outputs.get(w)!
 			const outLines = raw === '' ? [] : raw.split('\n')
 			const inline = outLines.length === 1
-			const desiredLine = `${w.indent}${w.call}${inline ? `: ${outLines[0]}` : ''}`
+			const bang = keepBang.has(w) ? '!' : ''
+			const desiredLine = `${w.indent}${bang}${w.call}${inline ? `: ${outLines[0]}` : ''}`
 			const desiredBlock = inline ? [] : outLines.map((l) => (l === '' ? `${w.indent}\t|` : `${w.indent}\t| ${l}`))
 			if (lines[w.lineIdx] !== desiredLine) ops.push({ pos: w.lineIdx, type: 'replace', text: desiredLine })
 			const current = w.hasOutput ? lines.slice(w.outputStartIdx, w.outputEndIdx + 1) : []
@@ -2864,6 +2870,10 @@ interface Control {
 // output into the file on the next tick rather than the one that launched it.
 const widgetRunning = new Set<string>()
 const widgetOutputs = new Map<string, string>()
+// Tracks the lifecycle of a `!` refresh-now so the `!` survives on the line until its result lands
+// (rather than being consumed the instant the run is launched): `running` from launch, `done` once
+// the output is cached. A `done` entry is consumed — and the `!` stripped — on the next tick.
+const widgetBang = new Map<string, 'running' | 'done'>()
 let requestWake: (() => void) | null = null
 
 async function tick(rt: Rt) {
@@ -3360,6 +3370,7 @@ async function tick(rt: Rt) {
 	if (!DRY) {
 		const now = Date.now()
 		const seen = new Map<string, Map<string, number>>() // label → (widget name → occurrence), for a stable run key
+		const keepBangItems = new Set<WidgetItem>() // `!` refresh-now items whose run hasn't returned yet — keep the `!`
 		const outputsByPath = new Map<string, Map<WidgetItem, string>>()
 		const setOut = (path: string, item: WidgetItem, text: string) => {
 			const m = outputsByPath.get(path) ?? new Map<WidgetItem, string>()
@@ -3390,13 +3401,29 @@ async function tick(rt: Rt) {
 					if (!widgetOutputs.has(stable)) widgetOutputs.set(stable, widgetOutput(w, c.lines).join('\n'))
 					setOut(c.path, w, widgetOutputs.get(stable)!)
 					const lastRun = rt[s.label]?.widgets?.[key]?.lastRun ?? 0
-					// A leading `!` (`w.bang`) forces a refresh now, whatever the gate says. Absent a bang, a
-					// one-shot (`&`) runs a single time and never again; a live (`&&`) reruns once its interval
-					// has elapsed. Both gates survive restarts via `lastRun` in controller.json. `widgetRunning`
-					// keeps a still-running widget from being relaunched by a later tick.
-					const due = w.bang || (w.once ? lastRun === 0 : now - lastRun >= def.interval)
+					// A leading `!` (`w.bang`) forces a refresh now, whatever the gate says, and the `!` stays on
+					// the line until the run returns: `widgetBang` goes `running` at launch, then `done` once the
+					// output lands — a `done` entry is consumed here (strip the `!`, don't relaunch) on the next
+					// tick. Absent a bang, a one-shot (`&`) runs a single time and never again; a live (`&&`)
+					// reruns once its interval has elapsed. Both gates survive restarts via `lastRun` in
+					// controller.json. `widgetRunning` keeps a still-running widget from being relaunched.
+					let due: boolean
+					if (w.bang) {
+						const phase = widgetBang.get(stable)
+						if (phase === 'done') {
+							widgetBang.delete(stable) // run finished — strip the `!` this tick, don't relaunch
+							due = false
+						} else {
+							keepBangItems.add(w) // launching now, or still running — keep the `!` until it lands
+							due = phase === undefined
+						}
+					} else {
+						widgetBang.delete(stable) // the `!` is gone from the file — drop any stale refresh state
+						due = w.once ? lastRun === 0 : now - lastRun >= def.interval
+					}
 					if (!due || widgetRunning.has(stable)) continue
 					widgetRunning.add(stable)
+					if (w.bang) widgetBang.set(stable, 'running')
 					// Mark lastRun at launch (not completion) so the interval counts from the start and a run
 					// longer than the interval doesn't spin up a second copy every tick.
 					const entry = (rt[s.label] ??= { starting: true, startedAt: 0, lanes: {} })
@@ -3408,6 +3435,7 @@ async function tick(rt: Rt) {
 						.catch(() => {})
 						.finally(() => {
 							widgetRunning.delete(stable)
+							if (widgetBang.get(stable) === 'running') widgetBang.set(stable, 'done')
 							requestWake?.()
 						})
 				}
@@ -3415,7 +3443,7 @@ async function tick(rt: Rt) {
 		}
 		for (const c of controls) {
 			const m = outputsByPath.get(c.path)
-			if (m) widgetOpsByPath.set(c.path, buildWidgetOps(c.sessions, c.lines, m))
+			if (m) widgetOpsByPath.set(c.path, buildWidgetOps(c.sessions, c.lines, m, keepBangItems))
 		}
 	}
 
