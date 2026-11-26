@@ -2,8 +2,8 @@
 import { aliasWorktree, applyOps, attachedFrom, backgroundWorktreeJob, buildDuckiesOps, buildOps, buildWidgetOps, dropDuringAttention, expandTemplates, expandTrim, frontierWindow, hasPendingInput, isSyntheticPrompt, laneCmdInFlight, lanesToReap, macroSteps, mergeSessions, paneBackgroundRunning, parse, planCapture, planQueue, reapTargets, resetLaneFrontier, resumeFlag, slashEcho, staleResumeLabels, stripAnsi, vacatedSessions, vacateOps, widgetOutput, widgetOutputLines, type Widgets } from './duckies'
 import { compileSession, merge3, nearestIndex, planSessionWriteback, toLines, viewBlocks } from './tui'
 import { appendLabel, colorizeLog } from './duckies-menu'
-import { clearLane, dismissKey, markLaneDone, readLanes, reloadLaneWidgets, revealLaneHeader, sleepHeader, Store, toggleSleep } from './duckies-notify'
-import { mkdtempSync, readFileSync as readFile, writeFileSync as writeFile } from 'node:fs'
+import { applyNotifyRequests, clearLane, dismissKey, markLaneDone, notifyRequestsFile, readLanes, reloadLaneWidgets, requestNotify, revealLaneHeader, sleepHeader, Store, toggleSleep } from './duckies-notify'
+import { existsSync, mkdtempSync, readFileSync as readFile, writeFileSync as writeFile } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join as joinPath } from 'node:path'
 
@@ -1869,6 +1869,19 @@ check(
 	).filter((l) => l.label === 'app')
 	check('readLanes: a lane id appears once, first file wins', dup.length === 1 && dup[0].text === 'first', JSON.stringify(dup))
 
+	// A session with no marked item (only `#` notes) still gets an idle lane so the view can list and
+	// focus it — but a label with real work in another file keeps that lane instead.
+	const idle = readLanes([{ file: '/z.dk', sessions: parse('notes\n\t# todo one\n\t# todo two\n').sessions }], tmp)
+	check('readLanes: a marker-less session yields one idle lane at its header', idle.length === 1 && idle[0].idle === true && idle[0].label === 'notes' && idle[0].line === 1 && idle[0].headerLine === 1, JSON.stringify(idle))
+	const idleDup = readLanes(
+		[
+			{ file: '/x.dk', sessions: parse('app\n\t# just a note\n').sessions },
+			{ file: '/y.dk', sessions: parse('app\n\t: real\n\t\t[DONE]\n').sessions },
+		],
+		tmp,
+	)
+	check('readLanes: a real lane in another file beats the idle one', idleDup.length === 1 && !idleDup[0].idle && idleDup[0].text === 'real', JSON.stringify(idleDup))
+
 	// A lane carries its session's `&name` widgets + their live output, so the view can echo them.
 	const fw = joinPath(tmp, 'widget.dk')
 	writeFile(fw, 'app\n\t&&pr: 3 open\n\t: fix the bug\n\t\t[NEEDS ATTENTION]\n')
@@ -1952,6 +1965,30 @@ check(
 	check('store: prune drops a woken snooze', !st.isSnoozed(k, t0 + 2000) && st.snoozeUntil(k) === undefined)
 
 	check('dismissKey is id + status + text, tab-joined', dismissKey({ id: 'app#1', status: 'DONE', text: 'sm .' } as never) === 'app#1\tDONE\tsm .')
+}
+
+// ---- snooze requests: another process asks, the board's store applies them on its next refresh ----
+{
+	const dir = mkdtempSync(joinPath(tmpdir(), 'duckies-req-'))
+	const st = new Store(joinPath(dir, 'notify.json'))
+	const t0 = Date.now()
+	const k = 'app#1\tDONE\tx'
+	check('requests: none pending applies nothing', !applyNotifyRequests(st, dir))
+	requestNotify(dir, { op: 'snooze', key: k, until: t0 + 60_000 })
+	check('requests: a pending snooze is applied', applyNotifyRequests(st, dir) && st.isSnoozed(k, t0))
+	check('requests: applied requests are consumed', !existsSync(notifyRequestsFile(dir)) && !applyNotifyRequests(st, dir))
+	requestNotify(dir, { op: 'unsnooze', key: k })
+	applyNotifyRequests(st, dir)
+	check('requests: an unsnooze cancels it', !st.isSnoozed(k, t0))
+	requestNotify(dir, { op: 'snooze', key: k, until: t0 + 60_000, sleep: true })
+	applyNotifyRequests(st, dir)
+	check('requests: a sleep snooze is flagged to wake on expiry', st.isSnoozed(k, t0) && st.isSleepSnoozed(k))
+	requestNotify(dir, { op: 'dismiss', key: k })
+	applyNotifyRequests(st, dir)
+	check('requests: a dismissal is applied', st.isDismissed(k))
+	requestNotify(dir, { op: 'undismiss', key: k })
+	applyNotifyRequests(st, dir)
+	check('requests: an undismiss restores it', !st.isDismissed(k))
 }
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`)

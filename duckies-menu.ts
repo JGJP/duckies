@@ -15,7 +15,7 @@
 import { spawn } from 'node:child_process'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { clearLane, dismissKey, markLaneDone, readLanes, reloadLaneWidgets, revealLaneHeader, Store, toggleSleep, type Lane } from './duckies-notify'
+import { applyNotifyRequests, clearLane, dismissKey, markLaneDone, readLanes, reloadLaneWidgets, revealLaneHeader, Store, toggleSleep, type Lane } from './duckies-notify'
 import type { Session } from './duckies'
 
 export interface DashboardOpts {
@@ -279,7 +279,7 @@ export function startDashboard(opts: DashboardOpts) {
 	const isLive = (l: Lane): boolean => live.has(l.label)
 	// Suffix noting a session with no live pane: intentionally slept (`?`) vs. just gone.
 	const sessTag = (l: Lane): string => (l.asleep ? ' · asleep' : isLive(l) ? '' : ' · closed')
-	const isDismissed = (l: Lane): boolean => store.isDismissed(dismissKey(l))
+	const isDismissed = (l: Lane): boolean => !!l.idle || store.isDismissed(dismissKey(l))
 	const isSnoozed = (l: Lane): boolean => store.isSnoozed(dismissKey(l), now())
 	const matchesFilter = (l: Lane): boolean => !filter || `${l.label} ${l.text}`.toLowerCase().includes(filter.toLowerCase())
 
@@ -319,6 +319,7 @@ export function startDashboard(opts: DashboardOpts) {
 	function refresh(): void {
 		lanes = readLanes(opts.parseControlFiles(), opts.stateDir)
 		const t = now()
+		applyNotifyRequests(store, opts.stateDir) // snoozes asked for from outside (duckies-status.ts)
 		// A sleep-snooze that has elapsed must wake its session back up (strip the `?`), the mirror of
 		// what sleep & snooze did when it started. Do this before prune drops the entry.
 		for (const l of lanes) {
@@ -605,7 +606,7 @@ export function startDashboard(opts: DashboardOpts) {
 
 	function dismissSelected(): void {
 		const l = flat[sel]
-		if (!l) return
+		if (!l || l.idle) return
 		const key = dismissKey(l)
 		if (!store.isDismissed(key)) undoStack.push(key)
 		store.toggleDismiss(key)
@@ -631,7 +632,7 @@ export function startDashboard(opts: DashboardOpts) {
 		const id = flat[sel]?.id
 		if (!id) return
 		const l = readLanes(opts.parseControlFiles(), opts.stateDir).find((x) => x.id === id)
-		if (!l) return
+		if (!l || l.idle) return
 		// A [NEEDS ATTENTION] frontier blocks duckies's `%` clear, so demote it to [DONE] first.
 		if (l.status === 'ATTENTION') markLaneDone(l)
 		clearLane(l)

@@ -6,7 +6,7 @@
 // Rendering + input live in duckies-menu.ts (the TUI); this module is the model, kept separate so
 // it's unit-testable and so it can't drift from the supervisor — it consumes the SAME parsed
 // sessions the tick does (passed in via `parseControlFiles`), rather than re-deriving lane state.
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { widgetOutput, type Kind, type Session } from './duckies'
 
@@ -55,6 +55,9 @@ export interface Lane {
 	asleep: boolean
 	// The session's `&name` widgets and their live output, echoed under the lane in the view.
 	widgets: LaneWidget[]
+	// A session with no marked item (e.g. only `#` notes): listed as permanently dismissed so it can
+	// still be found and focused, but it has no frontier for marker actions to act on.
+	idle?: boolean
 }
 
 // ---------------------------------------------------------------- lane extraction
@@ -108,6 +111,7 @@ export function sleepHeader(sessions: Session[], i: number): { line: number; ind
 // Deduped by id: the first file that holds the marker wins (mirrors the notifier's readLanes).
 export function readLanes(parsed: { file: string; sessions: Session[] }[], stateDir: string): Lane[] {
 	const byId = new Map<string, Lane>()
+	const idle: Lane[] = []
 	for (const { file, sessions } of parsed) {
 		// Raw file lines, so a widget's live output (stored inline or in a `| ` block) can be read
 		// back for display. Read once per file; a read failure just yields no widget output.
@@ -155,8 +159,30 @@ export function readLanes(parsed: { file: string; sessions: Session[] }[], state
 					widgets,
 				})
 			}
+			if (!seen.size)
+				idle.push({
+					id: `${s.label}#1`,
+					label: s.label,
+					dir: s.dir,
+					pane: 1,
+					isWorktree: s.worktreeBase !== undefined,
+					status: 'DONE',
+					text: '(nothing in flight)',
+					at: mtime(join(stateDir, `${s.label}.json`)),
+					file,
+					line: s.headerIdx + 1,
+					indent: s.indent ?? '',
+					markerLine: 0,
+					headerLine: sleepAt.line,
+					headerIndent: sleepAt.indent,
+					asleep: !!s.sleep,
+					widgets,
+					idle: true,
+				})
 		}
 	}
+	// Added last so a label with work in another file keeps its real lane.
+	for (const l of idle) if (!byId.has(l.id)) byId.set(l.id, l)
 	return [...byId.values()]
 }
 
@@ -314,6 +340,10 @@ export class Store {
 		this.save()
 	}
 
+	undismiss(key: string): void {
+		if (this.dismissedSet.delete(key)) this.save()
+	}
+
 	isSnoozed(key: string, now: number): boolean {
 		const at = this.snoozed.get(key)
 		return at !== undefined && at > now
@@ -330,6 +360,12 @@ export class Store {
 		else this.sleepSnoozedSet.delete(key)
 		this.dismissedSet.delete(key) // snoozing supersedes a dismissal
 		this.save()
+	}
+
+	// Cancel a snooze. A sleep-snooze keeps its sleep mark, so the board wakes the session at its
+	// next refresh just as if the snooze had run out.
+	unsnooze(key: string): void {
+		if (this.snoozed.delete(key)) this.save()
 	}
 
 	// Whether this snooze also slept the lane's session (so it must be woken on expiry).
@@ -367,4 +403,50 @@ export class Store {
 			renameSync(tmp, this.file)
 		} catch {}
 	}
+}
+
+// ---------------------------------------------------------------- snooze requests from other processes
+// A running board holds its Store in memory and would overwrite notify.json with its own copy, so
+// another process (duckies-status.ts, for clients like tenstoryhat) never writes the store while a
+// supervisor runs: it appends a request here (a snooze, a dismissal, or undoing either), and the
+// supervisor applies it at its next tick.
+// `sleep` marks a sleep & snooze: the caller has slept the session, and the board wakes it on expiry.
+export type NotifyRequest = { op: 'snooze'; key: string; until: number; sleep?: boolean } | { op: 'unsnooze' | 'dismiss' | 'undismiss'; key: string }
+
+export const notifyRequestsFile = (stateDir: string): string => join(stateDir, 'notify.requests')
+
+export function requestNotify(stateDir: string, req: NotifyRequest): void {
+	mkdirSync(stateDir, { recursive: true })
+	appendFileSync(notifyRequestsFile(stateDir), JSON.stringify(req) + '\n')
+}
+
+export function applyNotify(store: Store, req: NotifyRequest): void {
+	if (req.op === 'snooze') store.snooze(req.key, req.until, undefined, req.sleep)
+	else if (req.op === 'dismiss') store.dismiss(req.key)
+	else if (req.op === 'undismiss') store.undismiss(req.key)
+	else store.unsnooze(req.key)
+}
+
+// Take every pending request (renamed away first, so one appended meanwhile waits for the next
+// call rather than being lost) and apply it. Returns whether there were any.
+export function applyNotifyRequests(store: Store, stateDir: string): boolean {
+	const file = notifyRequestsFile(stateDir)
+	const taken = `${file}.taken`
+	try {
+		renameSync(file, taken)
+	} catch {
+		return false
+	}
+	let text = ''
+	try {
+		text = readFileSync(taken, 'utf8')
+		unlinkSync(taken)
+	} catch {}
+	for (const line of text.split('\n')) {
+		if (!line.trim()) continue
+		try {
+			applyNotify(store, JSON.parse(line) as NotifyRequest)
+		} catch {}
+	}
+	return true
 }

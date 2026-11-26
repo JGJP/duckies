@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url'
 import { fire } from '@jgjp/fire'
 import { $, sleep, YAML } from 'zx'
 import { startDashboard } from './duckies-menu'
+import { applyNotifyRequests, notifyRequestsFile, Store } from './duckies-notify'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 // Per-machine config (aliases/macros/widgets, plus the `duckspaces` control dir) lives here by
@@ -3703,6 +3704,9 @@ if (isMain)
 				dash?.teardown()
 				process.exit(RESTART_EXIT)
 			}
+			// Without a dashboard nothing holds the snooze store in memory, so apply snoozes asked for
+			// from outside straight to it (the dashboard applies them itself on refresh).
+			if (!dash && existsSync(notifyRequestsFile(STATE))) applyNotifyRequests(new Store(join(STATE, 'notify.json')), STATE)
 			await tick(rt)
 			dash?.refresh() // repull lane state into the notifier view now the tick's writes have landed
 			await new Promise<void>((resolve) => {
