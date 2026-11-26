@@ -2638,6 +2638,13 @@ const macroHasShell = (p: Prompt) => !!p.isMacro && p.steps!.some((st) => st.isC
 const isClaudeItem = (p: Prompt) => (p.isMacro ? macroHasClaude(p) : !p.isCmd && !p.isBarrier && !p.isShow && !p.isClear)
 const laneHasClaude = (s: Session, n: number) => s.prompts.some((p) => p.pane === n && isClaudeItem(p))
 const laneHasShell = (s: Session, n: number) => s.prompts.some((p) => p.pane === n && (p.isMacro ? macroHasShell(p) : p.isCmd))
+// Whether lane n's active frontier is a `$command` (or a macro currently sitting on a `$` step) —
+// a command whose exit the shell pane's hook must report. Used when recreating a lost shell: if
+// such a command was in flight, it died with the pane and must be re-dispatched, else the lane
+// latches [EXECUTING] forever (the done-file can never post-date cmdSentAt). A prompt frontier
+// (shell merely idle/untagged) is left alone.
+export const laneCmdInFlight = (s: Session, n: number, lr: QueueRt): boolean =>
+	s.prompts.some((p) => p.pane === n && p.desiredKind === 'EXECUTING' && (p.isCmd || (p.isMacro && !!p.steps?.[lr.macroStep ?? 0]?.isCmd)))
 const lanePromptCount = (s: Session, n: number) => s.prompts.filter((p) => p.pane === n && isClaudeItem(p)).length
 
 // Only the frontier item keeps a marker: strip every other [EXECUTING]/[DONE]/[WAITING].
@@ -2653,7 +2660,7 @@ const keepOnly = (s: Session, keep: Prompt | null) => {
 // a de-tagged claude pane is recreated — the killed pane's conversation died with the restore,
 // so the frontier turn must run again. No-op (returns false) when nothing is in flight, so a
 // first-time lane spawn isn't disturbed.
-const resetLaneFrontier = (s: Session, n: number, lr: QueueRt): boolean => {
+export const resetLaneFrontier = (s: Session, n: number, lr: QueueRt): boolean => {
 	const active = s.prompts.filter((p) => p.pane === n && (p.desiredKind === 'EXECUTING' || p.desiredKind === 'ATTENTION' || p.desiredKind === 'WAITING'))
 	if (!active.length) return false
 	for (const p of active) p.desiredKind = null
@@ -3199,6 +3206,11 @@ async function tick(rt: Rt) {
 				// tmux-resurrect stripped DUCKIES_SHELL/DUCKIES_PANE (commands would hang at
 				// [EXECUTING]). Either way recreate it (self-heal) before dispatching.
 				if (laneHasShell(s, n) && (await taggedPane(label, 'shell', n)) === null) {
+					// The restore/kill that cost us the tagged shell also lost whatever `$command` was
+					// mid-flight in it — its exit can never be reported now. Rewind the in-flight
+					// command (the shell analogue of the claude branch's resetLaneFrontier above) so the
+					// recreated, tagged shell gets it re-dispatched instead of the lane hanging forever.
+					if (laneCmdInFlight(s, n, lr)) resetLaneFrontier(s, n, lr)
 					actions.push(() => repairShell(label, dir, n))
 					continue
 				}

@@ -1,5 +1,5 @@
 #!/usr/bin/env tsx
-import { aliasWorktree, applyOps, backgroundWorktreeJob, buildDuckiesOps, buildOps, buildWidgetOps, dropDuringAttention, expandTemplates, expandTrim, frontierWindow, hasPendingInput, isSyntheticPrompt, lanesToReap, macroSteps, mergeSessions, paneBackgroundRunning, parse, planCapture, planQueue, reapTargets, resumeFlag, slashEcho, staleResumeLabels, stripAnsi, vacatedSessions, vacateOps, widgetOutput, widgetOutputLines, type Widgets } from './duckies'
+import { aliasWorktree, applyOps, backgroundWorktreeJob, buildDuckiesOps, buildOps, buildWidgetOps, dropDuringAttention, expandTemplates, expandTrim, frontierWindow, hasPendingInput, isSyntheticPrompt, laneCmdInFlight, lanesToReap, macroSteps, mergeSessions, paneBackgroundRunning, parse, planCapture, planQueue, reapTargets, resetLaneFrontier, resumeFlag, slashEcho, staleResumeLabels, stripAnsi, vacatedSessions, vacateOps, widgetOutput, widgetOutputLines, type Widgets } from './duckies'
 import { compileSession, merge3, nearestIndex, planSessionWriteback, toLines, viewBlocks } from './tui'
 import { appendLabel, colorizeLog } from './duckies-menu'
 import { clearLane, dismissKey, markLaneDone, readLanes, reloadLaneWidgets, revealLaneHeader, sleepHeader, Store, toggleSleep } from './duckies-notify'
@@ -323,6 +323,26 @@ check(
 	rn.sessions[0].prompts[0].isCmd && rn.sessions[0].prompts[0].marker?.kind === 'EXECUTING',
 )
 check('`$` executing command round-trips', applyOps(rn.lines, buildOps(rn.sessions)).join('\n') === running)
+
+// Shell self-heal: when a lane's shell pane is recreated (restore/kill) mid-command, the lost
+// command must be rewound so the fresh shell re-dispatches it — else the lane hangs at [EXECUTING]
+// forever (its done-file can never post-date cmdSentAt). laneCmdInFlight gates that rewind: true
+// for an in-flight `$` frontier, false for a prompt frontier (a shell merely idle must be left be).
+const cmdFrontier = parse('alpha\n\t$ gfa\n').sessions[0]
+const cmdRt = { sentAt: 0, cmdSentAt: 0, prevPromptCount: 0, macroStep: 0 }
+planQueue(cmdFrontier, cmdRt, { now: 100, state: null, cmdDoneMtime: null }) // dispatch `$ gfa` → EXECUTING
+check('laneCmdInFlight: true for an in-flight `$` command frontier', laneCmdInFlight(cmdFrontier, 1, cmdRt))
+const promptFrontier = parse('alpha\n\t: hello\n').sessions[0]
+const promptRt = { sentAt: 0, cmdSentAt: 0, prevPromptCount: 1, macroStep: 0 }
+planQueue(promptFrontier, promptRt, { now: 100, state: null, cmdDoneMtime: null }) // dispatch prompt → EXECUTING
+check('laneCmdInFlight: false for a prompt frontier (idle shell left alone)', !laneCmdInFlight(promptFrontier, 1, promptRt))
+// resetLaneFrontier then rewinds the lost command: marker dropped, timers zeroed, so it re-runs.
+cmdRt.cmdSentAt = 999
+const rewound = resetLaneFrontier(cmdFrontier, 1, cmdRt)
+check(
+	'resetLaneFrontier rewinds a lost `$` command so it re-dispatches',
+	rewound && cmdFrontier.prompts[0].desiredKind === null && cmdRt.cmdSentAt === 0 && cmdRt.macroStep === 0,
+)
 
 // 5d. planQueue: prompts and commands drain as ONE queue, bottom-to-top, one at a
 // time. `drain` simulates ticks, completing whatever is active each tick (a prompt
