@@ -2304,6 +2304,7 @@ async function reapLane(label: string, n: number, re: RtEntry) {
 // eyes are on, so we switch the most-recently-active client — the one you last interacted
 // with. Only clients parked on a controller-managed (`__*`) session are eligible, so a
 // reveal never yanks a terminal you've parked on your own unrelated (non-`__`) work.
+// When DUCKIES_TERM_APP is set, a client running inside that terminal wins outright.
 // Run outside tmux there is no "current" client, so we target it by name.
 async function showSession(label: string, window?: Window, explicitPane?: string) {
 	log(`showing ${T(label)}${window ? ` (${paneRole(window.kind, window.n)})` : ''}`)
@@ -2317,7 +2318,7 @@ async function showSession(label: string, window?: Window, explicitPane?: string
 	// pane), so the switch lands on it rather than the session's last-active window.
 	const pane = explicitPane ?? (window ? await paneFor(label, window.kind, window.n) : null)
 	if (pane) await tm`tmux select-window -t ${pane}`
-	const r = await tm`tmux list-clients -F ${'#{client_name}\t#{client_session}\t#{client_activity}'}`
+	const r = await tm`tmux list-clients -F ${'#{client_name}\t#{client_session}\t#{client_activity}\t#{client_pid}'}`
 	const clients = r.stdout
 		.split('\n')
 		.map((line) => line.split('\t'))
@@ -2328,10 +2329,45 @@ async function showSession(label: string, window?: Window, explicitPane?: string
 		await tm`tmux switch-client -c ${clients[0][0]} -t ${T(label)}`
 		return
 	}
+	// With TERM_APP configured, the client running inside that terminal is the one to switch,
+	// whatever other clients (other terminals, viewers) are attached or more recently active.
+	if (TERM_APP) {
+		const inTermApp = await clientsInApp(clients.map(([, , , pid]) => pid), TERM_APP)
+		const mine = clients.filter(([, , , pid]) => inTermApp.has(pid)).sort(([, , a], [, , b]) => Number(b) - Number(a))
+		if (mine.length) {
+			await tm`tmux switch-client -c ${mine[0][0]} -t ${T(label)}`
+			return
+		}
+	}
 	// Several terminals attached: switch the most-recently-active one parked on a `__*`
 	// session — the terminal you last touched — so the reveal lands where you're looking.
 	const watching = clients.filter(([, session]) => session?.startsWith(PREFIX)).sort(([, , a], [, , b]) => Number(b) - Number(a))
 	if (watching.length) await tm`tmux switch-client -c ${watching[0][0]} -t ${T(label)}`
+}
+
+// The subset of `pids` whose process ancestry includes a process whose command path contains
+// `app` (case-insensitive), e.g. "WezTerm" → /Applications/WezTerm.app/…/wezterm-gui.
+async function clientsInApp(pids: string[], app: string): Promise<Set<string>> {
+	const r = await $({ nothrow: true, quiet: true })`ps -axo pid=,ppid=,comm=`
+	const procs = new Map<string, { ppid: string; comm: string }>()
+	for (const line of r.stdout.split('\n')) {
+		const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)
+		if (m) procs.set(m[1], { ppid: m[2], comm: m[3].toLowerCase() })
+	}
+	const needle = app.toLowerCase()
+	const found = new Set<string>()
+	for (const pid of pids) {
+		for (let p: string | undefined = pid, hops = 0; p && p !== '0' && p !== '1' && hops < 50; hops++) {
+			const proc = procs.get(p)
+			if (!proc) break
+			if (proc.comm.includes(needle)) {
+				found.add(pid)
+				break
+			}
+			p = proc.ppid
+		}
+	}
+	return found
 }
 
 // ---------------------------------------------------------- DUCKIES agent windows
