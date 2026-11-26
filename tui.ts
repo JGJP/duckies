@@ -278,6 +278,7 @@ const C = {
 	marker: fgbg(255, 255, 255, 220, 4, 4), // white on #dc0404 (invalid.illegal.marker — [NO DIR …])
 	shownow: fgbg(0, 0, 0, 255, 255, 255), // black on #ffffff (markup.other.shownow)
 	clear: fgbg(0, 0, 0, 255, 230, 0), // black on #ffe600 (markup.other.clear)
+	trim: fgbg(0, 0, 0, 255, 230, 0), // black on #ffe600 (markup.other.trim) — a bare `TRIM` line, which plants `%` clears
 	sleep: fg(102, 102, 102), // #666666 muted grey (markup.other.sleep) — a slept `?` scope reads as dimmed
 	gutter: '\x1b[38;5;240m',
 	gutterCur: '\x1b[38;5;250m',
@@ -395,6 +396,9 @@ function colorsFor(line: string, row: number): (string | null)[] {
 		const inner = m[1].toLowerCase()
 		const c = inner.includes('executing') ? C.exec : inner.includes('done') ? C.done : inner.includes('attention') ? C.attn : inner.includes('error') ? C.error : inner.includes('waiting') ? C.waiting : C.marker
 		fill(lead, lead + m[1].length, c)
+	} else if (lead > 0 && body === 'TRIM') {
+		// A bare `TRIM` line (see expandTrim) — yellow like the `%` clears it plants.
+		fill(lead, n, C.trim)
 	} else if (body.startsWith('->')) {
 		// A `-> <summary>` note duckies mirrored below a finished prompt (see NOTE_RE / the note pass
 		// in duckies.ts). Matched before the worktree fallback so it isn't read as a label; painted

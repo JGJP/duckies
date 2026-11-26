@@ -1,5 +1,5 @@
 #!/usr/bin/env tsx
-import { aliasWorktree, applyOps, backgroundWorktreeJob, buildDuckiesOps, buildOps, buildWidgetOps, dropDuringAttention, expandTemplates, frontierWindow, hasPendingInput, isSyntheticPrompt, lanesToReap, macroSteps, mergeSessions, paneBackgroundRunning, parse, planCapture, planQueue, reapTargets, resumeFlag, slashEcho, staleResumeLabels, stripAnsi, vacatedSessions, vacateOps, widgetOutput, widgetOutputLines, type Widgets } from './duckies'
+import { aliasWorktree, applyOps, backgroundWorktreeJob, buildDuckiesOps, buildOps, buildWidgetOps, dropDuringAttention, expandTemplates, expandTrim, frontierWindow, hasPendingInput, isSyntheticPrompt, lanesToReap, macroSteps, mergeSessions, paneBackgroundRunning, parse, planCapture, planQueue, reapTargets, resumeFlag, slashEcho, staleResumeLabels, stripAnsi, vacatedSessions, vacateOps, widgetOutput, widgetOutputLines, type Widgets } from './duckies'
 import { compileSession, merge3, nearestIndex, planSessionWriteback, toLines, viewBlocks } from './tui'
 import { appendLabel, colorizeLog } from './duckies-menu'
 import { clearLane, dismissKey, markLaneDone, readLanes, reloadLaneWidgets, revealLaneHeader, sleepHeader, Store, toggleSleep } from './duckies-notify'
@@ -761,6 +761,18 @@ check(
 	dqArgs.sessions[0].prompts[0].steps?.[0].text === 'a b|c',
 	JSON.stringify(dqArgs.sessions[0].prompts[0].steps),
 )
+
+// expandTrim: a bare `TRIM` line anywhere in a block trims that block (it's not read as a worktree):
+// it's removed and a lane-scoped `%N` lands just below each lane's top (most recent) item block —
+// below its marker/note — so the lane collapses to that one item. A lane with a single item gets nothing.
+const trimLine = expandTrim('app\n\t: new\n\tTRIM\n\t: old\n\t\t[DONE]\n\tfeat\n\t\t: a\n\t\tTRIM\n\t\t: b\n\t\t: c\n')
+check(
+	'a bare TRIM line trims its own block and is removed',
+	trimLine === 'app\n\t: new\n\t%\n\t: old\n\t\t[DONE]\n\tfeat\n\t\t: a\n\t\t%\n\t\t: b\n\t\t: c\n',
+	JSON.stringify(trimLine),
+)
+check('a bare TRIM line is not a worktree', parse('app\n\tTRIM\n\t: a\n').sessions.length === 1)
+check('content without a TRIM line is returned untouched', expandTrim('app TRIM\n\t: TRIM this\n') === 'app TRIM\n\t: TRIM this\n')
 
 // expandTemplates: a `>name args` line is PASTED — replaced in the raw text by the template
 // body, arg-filled and re-indented so the call's own leading tabs prefix every body line (the

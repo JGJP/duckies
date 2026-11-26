@@ -331,6 +331,35 @@ export function expandTemplates(content: string, templates: Templates): string {
 	return changed ? out.join('\n') : content
 }
 
+// Expand every bare `TRIM` line in a `.dk` file's raw text: drop it and, in each lane of the label
+// block it sits in, insert a `%` clear just below that lane's top (most recent) item's block, so once
+// the drain reaches it everything older in the lane is collapsed away. Returns the input unchanged when
+// there's no `TRIM` line.
+export function expandTrim(content: string, aliases: Aliases = {}, macros: Macros = {}, widgets: Widgets = {}): string {
+	const { lines, sessions } = parse(content, aliases, macros, widgets)
+	// Deletes sort before inserts at the same index, so a `%` can take a deleted `TRIM` line's place.
+	const edits: { at: number; insert?: string }[] = []
+	for (const s of sessions) {
+		if (!s.trimLines) continue
+		for (const i of s.trimLines) edits.push({ at: i })
+		const items = s.prompts.filter((p) => !p.isClear && !p.isBarrier && !p.isShow)
+		for (const n of new Set(items.map((p) => p.pane))) {
+			const lane = items.filter((p) => p.pane === n)
+			if (lane.length < 2) continue
+			const top = lane.reduce((a, b) => (b.lineIdx < a.lineIdx ? b : a))
+			const after = Math.max(top.bodyEndIdx, top.marker?.lineIdx ?? -1, top.note?.lineIdx ?? -1)
+			edits.push({ at: after + 1, insert: `${top.indent}%${n === 1 ? '' : n}` })
+		}
+	}
+	if (!edits.length) return content
+	edits.sort((a, b) => b.at - a.at || (a.insert === undefined ? -1 : 1))
+	for (const e of edits) {
+		if (e.insert === undefined) lines.splice(e.at, 1)
+		else lines.splice(e.at, 0, e.insert)
+	}
+	return lines.join('\n')
+}
+
 // Expand a macro body into steps, in RUN order: fill args, drop blank and `#` comment lines,
 // classify each remaining line as a `$`command or a prompt, and reverse so they run
 // bottom-to-top like every other duckies queue (the body's last line runs first). A step's
@@ -473,6 +502,8 @@ export interface Session {
 	// The `DUCKIES:` directives in this session's block. Kept separate from `prompts` for the same
 	// reason — they run a background agent on the files, never enter the queue or a tmux pane.
 	duckies: DuckiesItem[]
+	// Bare `TRIM` lines in this session's own block (see expandTrim).
+	trimLines?: number[]
 }
 
 // A parsed `&name [args]` line plus its current output. Single-line output renders inline on the
@@ -949,6 +980,8 @@ export function parse(content: string, aliases: Aliases = {}, macros: Macros = {
 				target.sessionMarker = { text: body, lineIdx: i }
 				target.desiredSession = body
 			}
+		} else if (t === 'TRIM') {
+			;(target.trimLines ??= []).push(i)
 		} else if (NOTE_RE.test(t)) {
 			// A `-> <summary>` line duckies wrote below a finished prompt or `DUCKIES:` directive.
 			// Inert (no marker, never runs); attach it to the nearest preceding item so buildOps
@@ -2892,14 +2925,14 @@ async function tick(rt: Rt) {
 	if (files.length === 0) return
 	// ---- template expansion pass: physically inject `>name args` calls into the files ----
 	// Before anything else looks at the queue, rewrite any template call lines into their bodies
-	// (see expandTemplates). This mutates the `.dk` file itself, so we write and return: the write
+	// (see expandTemplates) and any `TRIM` lines into their `%` clears (see expandTrim). This mutates the `.dk` file itself, so we write and return: the write
 	// wakes the watcher and the next tick parses+drives the now-ordinary injected rows, exactly as
 	// if the user had typed them. In dry-run atomicWrite only logs, so we fall through unchanged.
 	if (!DRY) {
 		let injected = false
 		for (const path of files) {
 			const content = readFileSync(path, 'utf8')
-			const next = expandTemplates(content, templates)
+			const next = expandTrim(expandTemplates(content, templates), aliases, macros, widgets)
 			if (next === content) continue
 			atomicWrite(path, next)
 			injected = true

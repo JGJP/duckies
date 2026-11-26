@@ -69,6 +69,10 @@ syntax match duckiesShow /^\t\+ *\c\%(show\|!\)\s*$/
 " yellow background so it reads as an action mark.
 syntax match duckiesClear /^\t\+ *%\+\d*\s*$/
 
+" Trim item: a bare `TRIM` line plants `%` clears in its block's lanes (see expandTrim). Defined
+" after duckiesWorktree so it wins the line; yellow like the `%` it plants.
+syntax match duckiesTrim /\C^\t\+ *TRIM\s*$/
+
 " Status markers (controller-written): [EXECUTING] [DONE] [NEEDS ATTENTION] [NO DIR …] …
 syntax match duckiesStatus /^\t\+ *\[[^\]]*\]\s*$/
 
@@ -111,6 +115,7 @@ highlight default duckiesWaiting guifg=#000000 guibg=#33c6ff ctermfg=0 ctermbg=4
 highlight default duckiesShowNow guifg=#000000 guibg=#ffffff ctermfg=0 ctermbg=15
 " Black on yellow for a `%` clear-below line; `default` so a colorscheme can override.
 highlight default duckiesClear guifg=#000000 guibg=#ffe600 ctermfg=0 ctermbg=226
+highlight default duckiesTrim guifg=#000000 guibg=#ffe600 ctermfg=0 ctermbg=226
 " Macro calls: black on LINE green (#06C755); `default` so a colorscheme can override.
 highlight default duckiesMacro guifg=#000000 guibg=#06c755 ctermfg=black ctermbg=41
 " Template calls: magenta (#e68fdd), no background — distinct from the green macro it resembles;

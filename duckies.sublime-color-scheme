@@ -69,6 +69,11 @@
 			"background": "#ffe600",
 		},
 		{
+			"scope": "markup.other.trim.duckies",
+			"foreground": "#000000",
+			"background": "#ffe600",
+		},
+		{
 			// A slept `?` scope — greyed out so a dormant header/worktree reads as inactive.
 			"scope": "markup.other.sleep.duckies",
 			"foreground": "#666666",

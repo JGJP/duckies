@@ -341,6 +341,10 @@ moonbase-2
   If clearing empties a **live** label entirely, the label itself is then removed (a worktree
   cascades up to remove its now-empty repo), so a `%` at the top of a worktree cleans the whole
   thing away when its work is done. Idle or never-spawned empty headers are left in place.
+- A bare **`TRIM`** line anywhere in a label's block is a one-shot that trims every lane down to
+  its most recent item: the supervisor removes it and inserts a `%`
+  (`%2`, `%3`, … per lane) just below each lane's top item, so the older run below it is
+  cleared once it has finished. Lanes with a single item are left alone.
 - A **`DUCKIES: …`** line asks a background Claude to **edit the `.dk` files themselves** (e.g.
   `DUCKIES: remove every idle lane here`) — it's a one-shot meta-command, not a queue item. See
   [DUCKIES directives](#duckies-directives) below.
@@ -362,6 +366,7 @@ moonbase-2
 | Add an indented `#` line | Halts the drain there (a barrier / comment) until you delete it — a plain `#` halts every lane, a numbered `#2`/`##` only that lane; a column-0 `#` is just a comment |
 | Add a `show` line | When the queue reaches it, switches your attached tmux client to this session, then deletes the line |
 | Add a `%` line (`%`/`%%`/`%N`) | When the drain reaches it, deletes that lane's completed `prompt`/`$command` lines below it — and itself — collapsing the finished run |
+| Add a bare `TRIM` line to a label's block | Removes it and inserts a lane-scoped `%` below each lane's most recent item, leaving only that item once the drain reaches it |
 | Add a leading `!` to a session header | Switches your attached tmux client to this session immediately (queue-independent), then strips the `!` |
 | Add a leading `!` at the start of any item line (or its marker, or a `|` body line → the parent prompt) | Reveals that item's window immediately — the shell for a `$command`, the claude pane for a prompt — then strips the `!` |
 | Delete all prompts under a session (keeping the header / other lines) | Sends `/clear` (session stays alive, idle) |

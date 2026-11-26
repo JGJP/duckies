@@ -43,6 +43,10 @@
 						"settings": { "foreground": "#000000", "background": "#FFE600" }
 					},
 					{
+						"scope": "markup.other.trim.duckies",
+						"settings": { "foreground": "#000000", "background": "#FFE600" }
+					},
+					{
 						"scope": "markup.other.sleep.duckies",
 						"settings": { "foreground": "#666666" }
 					},

@@ -101,6 +101,13 @@
 			}
 		},
 		{
+			"comment": "Trim item: a bare `TRIM` line plants `%` clears in its block's lanes (see expandTrim). Matched before the worktree fallback so it isn't read as a label; yellow like the `%` it plants.",
+			"match": "^\\t+ *(TRIM)[ ]*$",
+			"captures": {
+				"1": { "name": "markup.other.trim.duckies" }
+			}
+		},
+		{
 			"comment": "Status marker: [EXECUTING] (active). A leading `!` (reveal now) is handled by the show-now rule above.",
 			"match": "^\\t+ *((?i:\\[[^\\]]*executing[^\\]]*\\]))[ ]*$",
 			"captures": {
