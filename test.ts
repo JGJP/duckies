@@ -655,6 +655,27 @@ const bgMacro = (() => {
 })()
 check('a macro prompt step with background tasks holds at [WAITING] and does not advance', bgMacro.onStepZero && bgMacro.waiting, JSON.stringify(bgMacro))
 
+// A macro prompt step blocked on an AskUserQuestion (permission_prompt → [NEEDS ATTENTION]) must
+// stay flagged when the idle_prompt nudge fires ~60s into the open question, not advance the lane.
+// Regression for app:pr-3319, where @wc's question was skipped and @wait above it started.
+const attnMacro = (() => {
+	const macros = { wc: ': /watch-pr-comments\n' }
+	let content = 'alpha\n\t$ newer\n\t@wc\n'
+	const rt = { starting: false, startedAt: 0, sentAt: 0, cmdSentAt: 0, prevPromptCount: 1, macroStep: 0 }
+	const step = (io: Parameters<typeof planQueue>[2]) => {
+		const { lines, sessions } = parse(content, {}, macros)
+		planQueue(sessions[0], rt, io)
+		content = applyOps(lines, buildOps(sessions)).join('\n')
+	}
+	step({ now: 100, state: null, cmdDoneMtime: null })
+	step({ now: 200, state: { event: 'Notification', notify: 'permission_prompt', mtimeMs: 200 }, cmdDoneMtime: null, paneBusy: false })
+	const flagged = content.includes('[NEEDS ATTENTION]')
+	step({ now: 260, state: { event: 'Notification', notify: 'idle_prompt', mtimeMs: 260 }, cmdDoneMtime: null, paneBusy: false })
+	const held = content.includes('[NEEDS ATTENTION]') && !content.includes('[EXECUTING]')
+	return { flagged, held, content }
+})()
+check('idle_prompt nudge does not advance a macro step flagged [NEEDS ATTENTION]', attnMacro.flagged && attnMacro.held, JSON.stringify(attnMacro))
+
 // Multiline prompt: lines indented deeper than a `:` line fold into that prompt's text and
 // dispatch as one `\n`-joined block; there's still only one queue item, and its completion
 // marker lands BELOW the body (not wedged between the prompt line and its body).

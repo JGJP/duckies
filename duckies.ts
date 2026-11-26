@@ -2774,7 +2774,12 @@ export function planQueue(s: Session, rt: QueueRt, io: PlanIO): Dispatch[] {
 			else if (io.paneBusy === true) active.desiredKind = 'EXECUTING'
 			else if (isBlockingNotify(io.state, rt.sentAt)) active.desiredKind = 'ATTENTION'
 			else if (io.paneBackground === true) active.desiredKind = 'WAITING'
-			else if (isTurnEnd(io.state, rt.sentAt)) advance()
+			// Same idle-nudge guard as a plain prompt (below): the nudge fires ~60s into an open
+			// AskUserQuestion / permission prompt too, and mustn't advance past a flagged step.
+			else if (isTurnEnd(io.state, rt.sentAt)) {
+				if (active.desiredKind === 'ATTENTION' && isIdleNudge(io.state)) active.desiredKind = 'ATTENTION'
+				else advance()
+			}
 			else if (isResume(io.state, rt.sentAt)) active.desiredKind = 'EXECUTING'
 		} else if (active.isCmd) {
 			if (io.cmdDoneMtime !== null && io.cmdDoneMtime > (rt.cmdSentAt ?? 0)) {
