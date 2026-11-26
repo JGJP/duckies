@@ -1746,24 +1746,6 @@ export const slashEcho = (captured: string, sent: string): boolean => {
 
 const PREFIX = '__'
 const T = (label: string) => `${PREFIX}${label}`
-const q = (s: string) => `'${s.replace(/'/g, "'\\''")}'`
-
-// The duckies-view window (window 0 of a top-level session): the tui in `--session` mode,
-// showing this label's `.dk` blocks compiled across every control file — live, editable,
-// bidirectionally synced. Launched with the same dir/alias/macro env the supervisor resolved,
-// so it compiles from exactly the files duckies manages. tsx is taken from the repo's own
-// node_modules so the pane needs nothing on PATH.
-const TUI_PATH = join(HERE, 'tui.ts')
-const TSX_BIN = join(HERE, 'node_modules', '.bin', 'tsx')
-function viewCmd(label: string): string {
-	// `env` so the assignments work regardless of the pane's login shell (fish has no
-	// `VAR=val cmd` form); values are single-quoted for the shell that types the line.
-	const env: string[] = [`DUCKIES_DIR=${q(CONTROL_DIR)}`]
-	for (const k of ['DUCKIES_FILE', 'DUCKIES_ALIASES', 'DUCKIES_MACROS', 'DUCKIES_WIDGETS', 'DUCKIES_DEV_DIR'] as const) {
-		if (process.env[k]) env.push(`${k}=${q(process.env[k]!)}`)
-	}
-	return `env ${env.join(' ')} ${q(TSX_BIN)} ${q(TUI_PATH)} --session ${q(label)}`
-}
 
 async function listTmux(): Promise<Set<string>> {
 	const r = await $({ nothrow: true, quiet: true })`tmux list-sessions -F '#{session_name}'`
@@ -2081,21 +2063,21 @@ async function doSpawn(label: string, dir: string, resumeId?: string) {
 	log(`spawning ${T(label)} in ${dir}`)
 	if (DRY) return
 	const tm = $({ nothrow: true, quiet: true })
-	// Every session opens with the duckies view as window 0 (so it sorts first and an attach
-	// lands on it): a live, editable, cross-file-merged view of this label's `.dk` blocks. A
-	// worktree label has no column-0 header of its own, so its view is compiled with the parent
-	// repo header as context (see tui.ts viewParts) — the pane still just runs `--session <label>`.
-	await tm`tmux new-session -d -s ${T(label)} -n duckies -c ${CONTROL_DIR}`
-	const viewPane = (await tm`tmux list-panes -t ${T(label)} -F ${'#{pane_id}'}`).stdout.split('\n')[0]?.trim() || T(label)
-	await tm`tmux set-option -p -t ${viewPane} @duckies view`
+	// Birth the session as lane 1's claude window (window 0), so attaching/revealing lands straight on
+	// the agent. There's no separate duckies-view pane any more — autofocus opens the lane's `.dk`
+	// location in the editor instead. The env mirrors ensurePaneWindow's lane-1 claude case so a pane
+	// recreated later (repairClaude) reports the same way.
+	const env = ['-e', `DUCKIES_LABEL=${label}`, '-e', `DUCKIES_STATE=${STATE}`]
+	await tm`tmux new-session -d -s ${T(label)} -n claude -c ${dir} ${env}`
+	const claudePaneId = (await tm`tmux list-panes -t ${T(label)} -F ${'#{pane_id}'}`).stdout.split('\n')[0]?.trim() || T(label)
+	await tm`tmux set-option -p -t ${claudePaneId} @duckies claude`
 	await sleep(300)
-	await typeInto(viewPane, viewCmd(label))
-	// claude + shell as their own tagged windows; ensurePaneWindow sets DUCKIES_LABEL/STATE
-	// per-window, so no session-level env is needed (and none leaks to ad-hoc windows).
-	await ensurePaneWindow(label, dir, 'claude', 1, resumeId)
+	if (resumeId) log(`resuming ${T(label)} conversation ${resumeId}`)
+	await typeInto(claudePaneId, launchCmd(resumeId))
+	// shell as its own tagged window; ensurePaneWindow sets DUCKIES_LABEL/STATE per-window.
 	await makeShellWindow(label, dir)
-	// Focus the view window so attaching/revealing the session lands on it first.
-	await tm`tmux select-window -t ${viewPane}`
+	// Focus the claude window so attaching/revealing the session lands on it.
+	await tm`tmux select-window -t ${claudePaneId}`
 	// The tmux steps above run with nothrow; a partial spawn leaves a half-formed
 	// session that blocks command dispatch. Warn loudly (the readiness gate repairs it).
 	const roles = await taggedRoles(label)
