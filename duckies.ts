@@ -363,13 +363,20 @@ export function expandTrim(content: string, aliases: Aliases = {}, macros: Macro
 // Expand a macro body into steps, in RUN order: fill args, drop blank and `#` comment lines,
 // classify each remaining line as a `$`command or a prompt, and reverse so they run
 // bottom-to-top like every other duckies queue (the body's last line runs first). A step's
-// own lane sigil is ignored — the steps run in the macro item's own lane.
-export function macroSteps(body: string, args: string[]): MacroStep[] {
-	return body
-		.replace(/\n+$/, '')
-		.split('\n')
-		.map((b) => fillArgs(b, args).trim())
-		.filter((b) => b !== '' && !BARRIER_RE.test(b))
+// own lane sigil is ignored — the steps run in the macro item's own lane. A `@name [args]` line
+// naming a known macro is inlined in place (recursively; a cycle is left as a literal line).
+export function macroSteps(body: string, args: string[], macros: Macros = {}, name?: string): MacroStep[] {
+	const flatten = (body: string, args: string[], seen: string[]): string[] =>
+		body
+			.replace(/\n+$/, '')
+			.split('\n')
+			.map((b) => fillArgs(b, args).trim())
+			.filter((b) => b !== '' && !BARRIER_RE.test(b))
+			.flatMap((b) => {
+				const m = b.match(MACRO_RE)
+				return m && macros[m[2]] !== undefined && !seen.includes(m[2]) ? flatten(macros[m[2]], m[3] ? macroArgs(m[3]) : [], [...seen, m[2]]) : [b]
+			})
+	return flatten(body, args, name ? [name] : [])
 		.map((b) => (CMD_RE.test(b) ? { text: b.replace(CMD_RE, ''), isCmd: true } : { text: b.replace(PROMPT_RE, ''), isCmd: false }))
 		.reverse()
 }
@@ -842,7 +849,7 @@ export function parse(content: string, aliases: Aliases = {}, macros: Macros = {
 				isShow: false,
 				fired: false,
 				isMacro: true,
-				steps: macroSteps(macros[macroMatch[2]], macroMatch[3] ? macroArgs(macroMatch[3]) : []),
+				steps: macroSteps(macros[macroMatch[2]], macroMatch[3] ? macroArgs(macroMatch[3]) : [], macros, macroMatch[2]),
 				showNow: leadingBang || undefined,
 				showNowInline: leadingBang || undefined,
 				strippedLine: leadingBang ? tabs + t : undefined,

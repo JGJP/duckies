@@ -746,6 +746,21 @@ check(
 	JSON.stringify(steps),
 )
 
+// A `@name` line inside a macro body inlines that macro's steps in place (with its own args);
+// a self-referencing cycle stays a literal line instead of recursing forever.
+const nested = parse('app\n\t@gcopr 2860\n', {}, { gcopr: '@ni\n$ gcopr -b {0}', ni: '$ nr unpack\n$ ni\n@gcopr' })
+check(
+	'a nested @macro line expands to its steps instead of a prompt',
+	JSON.stringify(nested.sessions[0].prompts[0].steps) ===
+		JSON.stringify([
+			{ text: 'gcopr -b 2860', isCmd: true },
+			{ text: '@gcopr', isCmd: false },
+			{ text: 'ni', isCmd: true },
+			{ text: 'nr unpack', isCmd: true },
+		]),
+	JSON.stringify(nested.sessions[0].prompts[0].steps),
+)
+
 // A quoted arg (single OR double quotes) is one whole arg, quotes stripped — so a multi-word
 // string like a commit message or a file path fills a single `{n}` intact instead of splitting
 // on its spaces. Unquoted tokens still split on whitespace as before.
