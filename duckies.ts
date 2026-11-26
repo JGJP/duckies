@@ -3639,6 +3639,11 @@ if (isMain)
 			return
 		}
 		acquireLock()
+		// `P` in the dashboard pauses the tick loop: while paused the supervisor runs no tick, so it does
+		// no `.dk` reads/writes and launches no widget runs, letting the user edit files by hand without
+		// it reconciling under them. The dashboard keeps reading `.dk` for its (read-only) view, so edits
+		// still show. Resuming wakes the loop to tick at once.
+		let paused = false
 		// Interactive dashboard: the full-screen notifier view with a log strip along the bottom (Tab
 		// expands it; m opens the config/new-label menu). Only in a real TTY; skipped in dry-run
 		// (returns above) and disabled with DUCKIES_TUI=0, so piped/headless runs log plainly.
@@ -3666,6 +3671,10 @@ if (isMain)
 				stopLaneBackground: (label, pane) => stopLaneBackground(label, pane),
 				revealSession: (label) => void showSession(label),
 				locateLabel,
+				setPaused: (p) => {
+					paused = p
+					if (!p) requestWake?.() // resume: tick now rather than waiting out the current sleep
+				},
 			})
 			process.on('exit', () => dash?.teardown())
 		}
@@ -3707,8 +3716,13 @@ if (isMain)
 			// Without a dashboard nothing holds the snooze store in memory, so apply snoozes asked for
 			// from outside straight to it (the dashboard applies them itself on refresh).
 			if (!dash && existsSync(notifyRequestsFile(STATE))) applyNotifyRequests(new Store(join(STATE, 'notify.json')), STATE)
-			await tick(rt)
-			dash?.refresh() // repull lane state into the notifier view now the tick's writes have landed
+			// While paused, skip the tick entirely — no `.dk` reads/writes, no widget launches — and
+			// skip the refresh (which would re-read the files). A wake from an edit or a finished widget
+			// just re-sleeps below. Resuming (setPaused(false)) wakes us so the next iteration ticks.
+			if (!paused) {
+				await tick(rt)
+				dash?.refresh() // repull lane state into the notifier view now the tick's writes have landed
+			}
 			await new Promise<void>((resolve) => {
 				if (dirtyBetweenTicks) {
 					dirtyBetweenTicks = false

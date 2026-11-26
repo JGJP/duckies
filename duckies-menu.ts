@@ -40,6 +40,10 @@ export interface DashboardOpts {
 	// Locate an already-defined session for a typed label (resolved through aliases), so a "new
 	// label" that duplicates an existing one reveals it instead of appending a clashing header.
 	locateLabel: (header: string) => { file: string; line: number; label: string } | null
+	// `P` toggles pause: while paused the supervisor's tick loop does no reading or writing of `.dk`
+	// files and launches no widget runs. The notifier blocks its own `.dk`-mutating actions too, so a
+	// pause is a clean freeze the user can edit under. Resuming ticks immediately.
+	setPaused: (paused: boolean) => void
 }
 
 // ── log coloring (the bottom strip / fullscreen log) ───────────────────────────────────────────
@@ -262,6 +266,7 @@ export function startDashboard(opts: DashboardOpts) {
 	let filtering = false
 	let logFull = false // Tab: the log strip expands to fill the screen
 	let showWidgets = true // `w`: echo each lane's widget output below it
+	let paused = false // `P`: supervisor tick halted; no `.dk` reads/writes until resumed
 	let pendingG = false // first `g` of a `gg` (jump-to-top)
 	const undoStack: string[] = [] // keys of dismissals, newest last, for `u`
 	const logRing: string[] = [] // formatted log lines (ts + colorized), newest last
@@ -316,20 +321,25 @@ export function startDashboard(opts: DashboardOpts) {
 	}
 
 	// Re-pull lane state from the (freshly parsed) control files. Cheap enough to run each tick.
+	// Keeps running while paused — reading `.dk` for display is harmless and keeps the view accurate
+	// (so a lane removed while paused disappears) — but the one `.dk` *write* it does (the sleep-snooze
+	// wake) is held back until resume, since pause means "no writes".
 	function refresh(): void {
 		lanes = readLanes(opts.parseControlFiles(), opts.stateDir)
 		const t = now()
 		applyNotifyRequests(store, opts.stateDir) // snoozes asked for from outside (duckies-status.ts)
 		// A sleep-snooze that has elapsed must wake its session back up (strip the `?`), the mirror of
-		// what sleep & snooze did when it started. Do this before prune drops the entry.
-		for (const l of lanes) {
-			if (!l.asleep) continue
-			const key = dismissKey(l)
-			if (store.isSleepSnoozed(key) && !store.isSnoozed(key, t)) {
-				toggleSleep(l)
-				store.clearSleepSnooze(key)
+		// what sleep & snooze did when it started. Do this before prune drops the entry — but not while
+		// paused, as it edits the `.dk` file on disk.
+		if (!paused)
+			for (const l of lanes) {
+				if (!l.asleep) continue
+				const key = dismissKey(l)
+				if (store.isSleepSnoozed(key) && !store.isSnoozed(key, t)) {
+					toggleSleep(l)
+					store.clearSleepSnooze(key)
+				}
 			}
-		}
 		store.prune(new Set(lanes.map(dismissKey)), t)
 		rebuild()
 		scheduleRender()
@@ -497,7 +507,7 @@ export function startDashboard(opts: DashboardOpts) {
 		const snzCount = snoozedLanes.length ? ` · ${snoozedLanes.length} snoozed` : ''
 		const slpCount = sleepingLanes.length ? ` · ${sleepingLanes.length} sleeping` : ''
 		const filterTag = filter ? ` ${C.sel}/${filter}${reset}` : ''
-		const title = `${bold}duckies${reset}  ${C.muted}${attention.length} attention · ${done.length} done · ${executing.length} executing${dismCount}${snzCount}${slpCount}${reset}${filterTag}`
+		const title = `${bold}duckies${reset}  ${C.muted}${attention.length} attention · ${done.length} done · ${executing.length} executing${dismCount}${snzCount}${slpCount}${reset}${filterTag}${paused ? ` ${C.attn} PAUSED ${reset}` : ''}`
 		const more = rendered.length > bodyH ? ` · ${scrollTop + 1}-${Math.min(rendered.length, scrollTop + bodyH)}/${rendered.length}` : ''
 
 		const screen: string[] = [title]
@@ -588,7 +598,24 @@ export function startDashboard(opts: DashboardOpts) {
 	function move(delta: number): void {
 		if (!flat.length) return
 		sel = Math.max(0, Math.min(flat.length - 1, sel + delta))
+		render() // render() runs syncAutofocus() when autofocus is on
+	}
+
+	// Freeze/thaw the supervisor's tick (see DashboardOpts.setPaused). Navigation and view toggles
+	// stay live while paused; the actions that mutate `.dk` files are blocked via pausedBlocks().
+	function togglePause(): void {
+		paused = !paused
+		opts.setPaused(paused)
+		emit(paused ? 'paused — supervisor stopped writing .dk + running widgets; view stays live (press P to resume)' : 'resumed — supervisor ticking again')
+		if (!paused) refresh() // repull the state we stopped tracking while frozen
 		render()
+	}
+
+	// True (and logs) when `what` is disabled because we're paused — guards every `.dk` write below.
+	function pausedBlocks(what: string): boolean {
+		if (!paused) return false
+		emit(`paused — ${what} is disabled (press P to resume)`)
+		return true
 	}
 
 	function focusSelected(): void {
@@ -598,6 +625,7 @@ export function startDashboard(opts: DashboardOpts) {
 		// has nothing to switch to, so bang its header instead: the supervisor spawns it (--resuming
 		// the kept conversation) and reveals it on the next tick.
 		if (isLive(l)) opts.revealLane(l.label, l.pane)
+		else if (pausedBlocks(`spawning ${laneName(l)}`)) return
 		else {
 			revealLaneHeader(l)
 			emit(`focus: ${laneName(l)} has no live session — spawning + revealing it`)
@@ -629,6 +657,7 @@ export function startDashboard(opts: DashboardOpts) {
 	// Write a `%` clear for the selected lane (duckies collapses its finished run) and dismiss it.
 	// Re-reads for the freshest file/line, since a clear edits the .dk file on disk.
 	function clearSelected(): void {
+		if (pausedBlocks('clear')) return
 		const id = flat[sel]?.id
 		if (!id) return
 		const l = readLanes(opts.parseControlFiles(), opts.stateDir).find((x) => x.id === id)
@@ -648,6 +677,7 @@ export function startDashboard(opts: DashboardOpts) {
 	// next tick and the [DONE] flip reverts. (A genuinely-busy pane still re-derives [EXECUTING] — this
 	// only sticks for a lane that isn't actually running.)
 	async function markDoneSelected(): Promise<void> {
+		if (pausedBlocks('mark done')) return
 		const id = flat[sel]?.id
 		if (!id) return
 		const l = readLanes(opts.parseControlFiles(), opts.stateDir).find((x) => x.id === id)
@@ -670,6 +700,7 @@ export function startDashboard(opts: DashboardOpts) {
 	// Force a refresh-now on the selected lane's `&name` widgets (prepend `!`); the supervisor reruns
 	// them next tick. Re-reads for the freshest line numbers, since it edits the .dk file on disk.
 	function reloadSelected(): void {
+		if (pausedBlocks('widget reload')) return
 		const id = flat[sel]?.id
 		if (!id) return
 		const l = readLanes(opts.parseControlFiles(), opts.stateDir).find((x) => x.id === id)
@@ -686,6 +717,7 @@ export function startDashboard(opts: DashboardOpts) {
 	}
 
 	function sleepSelected(): void {
+		if (pausedBlocks('sleep')) return
 		const id = flat[sel]?.id
 		if (!id) return
 		const fresh = readLanes(opts.parseControlFiles(), opts.stateDir)
@@ -707,6 +739,7 @@ export function startDashboard(opts: DashboardOpts) {
 	}
 
 	function openSnoozeMenu(sleep = false): void {
+		if (sleep && pausedBlocks('sleep')) return // a plain snooze is store-only; sleep writes `?` to `.dk`
 		const l = flat[sel]
 		if (!l) return
 		const lastMs = store.lastSnoozeMs()
@@ -784,6 +817,10 @@ export function startDashboard(opts: DashboardOpts) {
 		if (!panel) return
 		const label = panel.inputText.trim()
 		if (!label) {
+			panel = null
+			return render()
+		}
+		if (pausedBlocks('adding a label')) {
 			panel = null
 			return render()
 		}
@@ -946,6 +983,7 @@ export function startDashboard(opts: DashboardOpts) {
 		if (k === 'D') return void markDoneSelected()
 		if (k === 'z') return sleepSelected()
 		if (k === 'h') return openSelected()
+		if (k === 'P') return togglePause()
 		if (k === 'R') return reloadSelected()
 		if (k === 'w') {
 			showWidgets = !showWidgets
