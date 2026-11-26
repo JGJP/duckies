@@ -3099,6 +3099,12 @@ async function tick(rt: Rt) {
 			if (live.has(label)) actions.push(() => doKill(label, survivor))
 			const e = (rt[label] ??= { starting: false, startedAt: 0, lanes: {} })
 			e.parked = true
+			// Its tmux is gone, so deleting the line later reaches the stale sweep below, not the
+			// kill loop — which needs these to remove the worktree it left on disk.
+			if (s.worktreeBase) {
+				e.worktreeDir = dir
+				e.worktreeBase = s.worktreeBase
+			}
 			continue
 		}
 		if (!existsSync(dir)) {
@@ -3293,7 +3299,8 @@ async function tick(rt: Rt) {
 	// --resuming a dead one. (reapTargets above only covers sessions still live in tmux; a pane that
 	// died on its own — idle-timeout, crash, manual kill — would otherwise leave its `conv` ids and
 	// state files lingering here forever.) A sleeping `?` session keeps its block in the file, so it
-	// stays in modelLabels and is never swept: only sleep→wake --resumes.
+	// stays in modelLabels and is never swept: only sleep→wake --resumes. A worktree left on disk
+	// (e.g. by sleep, which tears down tmux but keeps the dir) is removed here too.
 	for (const label of staleResumeLabels(live, modelLabels, RESERVED, rt)) {
 		const e = rt[label]
 		if (e.duckies && Object.keys(e.duckies).length) {
@@ -3302,6 +3309,12 @@ async function tick(rt: Rt) {
 			delete e.conv
 			rmResumeState(label)
 			continue
+		}
+		if (e.worktreeDir && e.worktreeBase) {
+			const { worktreeBase: base, worktreeDir: wdir } = e
+			actions.push(async () => {
+				void backgroundWorktreeJob(base, wdir, () => removeWorktree(label, base, wdir))
+			})
 		}
 		delete rt[label]
 		rmAllDoneFiles(label)
