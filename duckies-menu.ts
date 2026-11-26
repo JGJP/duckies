@@ -1,12 +1,16 @@
 // The supervisor's interactive terminal UI — the default view when `pnpm start` runs in a TTY.
 // It's a full-screen (alt-screen) notifier, ported from the standalone duckies-notifier: lanes are
 // grouped into NEEDS ATTENTION / DONE / EXECUTING / DISMISSED / SNOOZED / SLEEPING sections you can
-// navigate and act on (focus, snooze, sleep, dismiss, clear, open). The supervisor's own scrolling
-// log is shown as a short strip along the bottom; Tab expands it to fullscreen and back.
+// navigate and act on (focus, snooze, sleep, dismiss, clear, open). To keep the default view calm the
+// DISMISSED / SNOOZED / SLEEPING sections and the supervisor's scrolling log strip are hidden by
+// default (their counts still show in the title bar); the `m` menu toggles each back on, and Tab
+// fullscreens the log. The keyboard shortcuts aren't in the footer either — `?` opens a full help
+// overlay listing them all.
 //
-// Overlays layer on top: `m` opens the config/new-label menu (edit aliases/macros/widgets/templates,
-// add a label); `s`/`S` open the snooze picker; a shared-session sleep asks for confirmation. The
-// supervisor NEVER stops ticking while an overlay is open — only rendering changes.
+// Overlays layer on top: `m` opens the view/config menu (show dismissed/snoozed/sleeping/log, edit
+// aliases/macros/widgets/templates, add a label); `?` the help overlay; `s`/`S` the snooze picker; a
+// shared-session sleep asks for confirmation. The supervisor NEVER stops ticking while an overlay is
+// open — only rendering changes.
 //
 // Wired from duckies.ts: `log()` routes through `emit()` (buffered into the log strip, never written
 // straight to the screen), `refresh()` is called after each tick to repull lane state, and
@@ -171,6 +175,50 @@ const C = {
 	sel: fg(120, 220, 255),
 }
 
+// The dashboard header: a big figlet "duckies" (Standard font) with a duck paddling to its right.
+// colorBanner() tints the word and the duck and merges them row-by-row (padding keeps the duck aligned
+// regardless of the word's ragged right edge).
+const BANNER_WORD = [
+	'     _            _    _           ',
+	'  __| |_   _  ___| | _(_) ___  ___ ',
+	' / _` | | | |/ __| |/ / |/ _ \\/ __|',
+	'| (_| | |_| | (__|   <| |  __/\\__ \\',
+	' \\__,_|\\__,_|\\___|_|\\_\\_|\\___||___/',
+]
+// A single duck; the banner shows two of them paddling in line. Row 0 stays blank so the flock sits
+// against the bulk of the letters (the word's descenders live on rows 1-4).
+const DUCK = [
+	'   _ ',
+	' <(o) ',
+	'~(___)~~',
+]
+// No extra padding: the two ducks sit flush, their waterlines merging into one continuous ripple.
+const DUCK_W = Math.max(...DUCK.map((l) => l.length))
+// Two blank rows push the flock down so the ducks float with their waterline on the lettering's
+// baseline.
+const BANNER_DUCK = ['', '', ...DUCK.map((d) => `${d}${' '.repeat(DUCK_W - d.length)}${d}`)]
+const DUCK_FG = fg(255, 204, 0) // ducks: yellow
+const WATER_FG = fg(90, 160, 255) // the `~` ripples: blue
+function colorBanner(color: boolean): string[] {
+	const pad = Math.max(...BANNER_WORD.map((l) => l.length)) + 6
+	const rows = Math.max(BANNER_WORD.length, BANNER_DUCK.length)
+	return Array.from({ length: rows }, (_, i) => {
+		const w = BANNER_WORD[i] ?? ''
+		let duck = BANNER_DUCK[i] ?? ''
+		let gapN = Math.max(0, pad - w.length)
+		// One extra ripple off the flock's left: extend the water line a column further left by eating a
+		// space of the gap, so the duck bodies above stay aligned.
+		if (duck.startsWith('~') && gapN > 0) {
+			duck = `~${duck}`
+			gapN -= 1
+		}
+		const gap = ' '.repeat(gapN)
+		if (!color) return `${w}${gap}${duck}`
+		const tinted = `${DUCK_FG}${duck.replace(/~+/g, (m) => `${WATER_FG}${m}${DUCK_FG}`)}${reset}`
+		return `${bold}${C.label}${w}${reset}${gap}${tinted}`
+	})
+}
+
 const GUTTER = 2 // width of the "❯ " / "  " selection gutter every row carries
 const LOG_LINES = 5 // height of the bottom log strip in the split view
 const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
@@ -265,7 +313,12 @@ export function startDashboard(opts: DashboardOpts) {
 	let filter = ''
 	let filtering = false
 	let logFull = false // Tab: the log strip expands to fill the screen
+	let showLog = false // the bottom log strip; hidden by default, toggled from the `m` menu (Tab still fullscreens it)
+	let showInactive = false // the DISMISSED/SNOOZED/SLEEPING sections; hidden by default, toggled from the `m` menu
+	let help = false // `?`: a full-screen overlay listing every keyboard shortcut
 	let showWidgets = true // `w`: echo each lane's widget output below it
+	let autofocus = false // `f`: opening the selected lane's `.dk` location in the editor as you move
+	let lastAutofocusId: string | null = null // the lane autofocus last opened, so it only re-opens on change
 	let paused = false // `P`: supervisor tick halted; no `.dk` reads/writes until resumed
 	let pendingG = false // first `g` of a `gg` (jump-to-top)
 	const undoStack: string[] = [] // keys of dismissals, newest last, for `u`
@@ -274,8 +327,11 @@ export function startDashboard(opts: DashboardOpts) {
 	// prompt; `panel` is the `m` config/new-label menu.
 	let snooze: { lane: Lane; index: number; sleep: boolean } | null = null
 	let confirm: { message: string[]; onYes: () => void } | null = null
-	type PanelMode = 'menu' | 'pick' | 'input'
+	type PanelMode = 'menu' | 'pick' | 'input' | 'spawning'
 	let panel: { mode: PanelMode; sel: number; pickFiles: string[]; inputFile: string; inputText: string } | null = null
+	// Backstop deadline for the `spawning` spinner: once a new label's session goes live we drop the
+	// overlay, but if the spawn never shows up we still clear it so the view can't hang on the spinner.
+	let spawnDeadline = 0
 
 	let tornDown = false
 	let renderQueued = false
@@ -315,7 +371,9 @@ export function startDashboard(opts: DashboardOpts) {
 	// Recompute the flattened selectable list from the current lanes/filter, clamping the cursor.
 	function rebuild(): void {
 		const { attention, done, executing, dismissedLanes, snoozedLanes, sleepingLanes } = sections()
-		flat = [...attention, ...done, ...executing, ...dismissedLanes, ...snoozedLanes, ...sleepingLanes]
+		// A live filter reveals matching inactive lanes even when the section is otherwise hidden.
+		const revealInactive = showInactive || !!filter
+		flat = [...attention, ...done, ...executing, ...(revealInactive ? [...dismissedLanes, ...snoozedLanes, ...sleepingLanes] : [])]
 		// Hold the cursor at its position rather than following the row it was on; just clamp.
 		if (sel >= flat.length) sel = Math.max(0, flat.length - 1)
 	}
@@ -425,7 +483,8 @@ export function startDashboard(opts: DashboardOpts) {
 			rowsOut.push(...widgetRows(l))
 		}
 
-		if (dismissedLanes.length) {
+		const revealInactive = showInactive || !!filter
+		if (revealInactive && dismissedLanes.length) {
 			rowsOut.push({ text: '', sel: null })
 			rowsOut.push({ text: rule('DISMISSED', dismissedLanes.length), sel: null })
 			for (const l of dismissedLanes) {
@@ -437,7 +496,7 @@ export function startDashboard(opts: DashboardOpts) {
 			}
 		}
 
-		if (snoozedLanes.length) {
+		if (revealInactive && snoozedLanes.length) {
 			rowsOut.push({ text: '', sel: null })
 			rowsOut.push({ text: rule('SNOOZED', snoozedLanes.length), sel: null })
 			for (const l of snoozedLanes) {
@@ -449,7 +508,7 @@ export function startDashboard(opts: DashboardOpts) {
 			}
 		}
 
-		if (sleepingLanes.length) {
+		if (revealInactive && sleepingLanes.length) {
 			rowsOut.push({ text: '', sel: null })
 			rowsOut.push({ text: rule('SLEEPING', sleepingLanes.length), sel: null })
 			for (const l of sleepingLanes) {
@@ -478,12 +537,26 @@ export function startDashboard(opts: DashboardOpts) {
 		return [...pad, ...tail]
 	}
 
+	// Open the selected lane in the editor whenever the selection lands on a *different* lane — covers
+	// j/k as well as the cursor shifting because an action (done/dismiss/clear) or a poll removed a
+	// lane out from under it. The id dedupe keeps frequent re-renders (spinner, etc.) from re-opening.
+	function syncAutofocus(): void {
+		if (!autofocus || filtering) return
+		const l = flat[sel]
+		if (!l) return void (lastAutofocusId = null)
+		if (l.id === lastAutofocusId) return
+		lastAutofocusId = l.id
+		openInEditor(l.file, l.line, true)
+	}
+
 	function render(): void {
 		if (tornDown) return
 		if (confirm) return renderConfirm()
 		if (snooze) return renderSnooze()
 		if (panel) return renderPanel()
+		if (help) return renderHelp()
 		if (logFull) return renderLogFull()
+		syncAutofocus()
 
 		const built = buildRows()
 		const rendered = built.map((r) => {
@@ -492,8 +565,19 @@ export function startDashboard(opts: DashboardOpts) {
 			return { line: `${gutter}${selected ? bold : ''}${r.text}`, selLine: selected }
 		})
 
-		// Layout: 1 title + bodyH lanes + 1 log rule + LOG_LINES log + 1 footer = rows().
-		const bodyH = Math.max(1, rows() - 3 - LOG_LINES)
+		// The header is the multi-line ASCII banner, plus a tag line (filter/autofocus/PAUSED) when any
+		// of those is active.
+		const filterTag = filter ? ` ${C.sel}/${filter}${reset}` : ''
+		const autofocusTag = autofocus ? ` ${C.sel}autofocus${reset}` : ''
+		const pausedTag = paused ? ` ${C.attn} PAUSED ${reset}` : ''
+		const header = colorBanner(color)
+		if (filter || autofocus || paused) header.push(`  ${`${filterTag}${autofocusTag}${pausedTag}`.trimStart()}`)
+		header.push('') // breathing room between the banner and the first section
+
+		// Layout: header lines + bodyH lanes + 1 footer = rows(), plus (1 log rule + LOG_LINES) when the
+		// log strip is shown. The strip is hidden by default (`m` menu toggles it; Tab fullscreens it).
+		const logReserve = showLog ? 1 + LOG_LINES : 0
+		const bodyH = Math.max(1, rows() - 1 - header.length - logReserve)
 		const selLineIdx = rendered.findIndex((l) => l.selLine)
 		if (selLineIdx >= 0) {
 			if (selLineIdx < scrollTop) scrollTop = selLineIdx
@@ -502,23 +586,19 @@ export function startDashboard(opts: DashboardOpts) {
 		scrollTop = Math.max(0, Math.min(scrollTop, Math.max(0, rendered.length - bodyH)))
 		const view = rendered.slice(scrollTop, scrollTop + bodyH)
 
-		const { attention, done, executing, dismissedLanes, snoozedLanes, sleepingLanes } = sections()
-		const dismCount = dismissedLanes.length ? ` · ${dismissedLanes.length} dismissed` : ''
-		const snzCount = snoozedLanes.length ? ` · ${snoozedLanes.length} snoozed` : ''
-		const slpCount = sleepingLanes.length ? ` · ${sleepingLanes.length} sleeping` : ''
-		const filterTag = filter ? ` ${C.sel}/${filter}${reset}` : ''
-		const title = `${bold}duckies${reset}  ${C.muted}${attention.length} attention · ${done.length} done · ${executing.length} executing${dismCount}${snzCount}${slpCount}${reset}${filterTag}${paused ? ` ${C.attn} PAUSED ${reset}` : ''}`
 		const more = rendered.length > bodyH ? ` · ${scrollTop + 1}-${Math.min(rendered.length, scrollTop + bodyH)}/${rendered.length}` : ''
 
-		const screen: string[] = [title]
+		const screen: string[] = [...header]
 		for (const l of view) screen.push(l.line)
-		while (screen.length < 1 + bodyH) screen.push('')
-		const logRule = `${C.rule}── ${reset}${C.muted}log${reset} ${C.rule}${'─'.repeat(Math.max(0, cols() - 7 - 18))}${reset} ${C.muted}Tab: fullscreen${reset}`
-		screen.push(logRule)
-		for (const l of logTail(LOG_LINES)) screen.push(l)
+		while (screen.length < header.length + bodyH) screen.push('')
+		if (showLog) {
+			const logRule = `${C.rule}── ${reset}${C.muted}log${reset} ${C.rule}${'─'.repeat(Math.max(0, cols() - 7 - 18))}${reset} ${C.muted}Tab: fullscreen${reset}`
+			screen.push(logRule)
+			for (const l of logTail(LOG_LINES)) screen.push(l)
+		}
 		const footer = filtering
 			? `${C.sel}/${reset}${filter}${C.sel}█${reset}  ${C.muted}enter/esc keep filter & navigate${reset}`
-			: `${C.muted}j/k move · space focus · s/S snooze · z sleep · d dismiss · D done · u undo · x clear · h open · w widgets · R reload · / filter · m menu · q quit${more}${reset}`
+			: `${C.muted}? keys · m menu · / filter · q quit${more}${reset}`
 		screen.push(footer)
 		blit(screen)
 	}
@@ -528,6 +608,38 @@ export function startDashboard(opts: DashboardOpts) {
 		const title = `${bold}duckies — log${reset}  ${C.muted}${logRing.length} lines${reset}`
 		const body = logTail(Math.max(1, h - 2))
 		blit([title, ...body, `${C.muted}Tab: back to notifier · q quit${reset}`])
+	}
+
+	// The `?` help overlay: every keyboard shortcut, grouped. Closed with ?/esc/q.
+	function renderHelp(): void {
+		const key = (k: string): string => `${C.sel}${k}${reset}`
+		const row = (k: string, desc: string): string => `  ${key(k.padEnd(9))}${C.label}${desc}${reset}`
+		const head = (t: string): string => `${bold}${t}${reset}`
+		const body = [
+			'',
+			head('navigate'),
+			row('j / k', 'move selection'),
+			row('gg / G', 'jump to top / bottom'),
+			row('/', 'filter (esc clears)'),
+			'',
+			head('act on selection'),
+			row('space', 'focus / spawn the lane'),
+			row('s / S', 'snooze / sleep & snooze'),
+			row('z', 'sleep'),
+			row('d / u', 'dismiss / undo dismiss'),
+			row('D', 'mark done'),
+			row('x', 'clear the run'),
+			row('h / p', 'open in editor / open PR'),
+			row('R', 'reload widgets'),
+			'',
+			head('view & supervisor'),
+			row('m', 'menu — show dismissed/snoozed/sleeping/log, edit config'),
+			row('Tab', 'fullscreen the log'),
+			row('w / f', 'toggle widgets / autofocus'),
+			row('P', 'pause / resume the supervisor'),
+			row('q', 'quit'),
+		]
+		blitFrame(`${bold}duckies — keys${reset}`, body, `${C.muted}? / esc / q close${reset}`)
 	}
 
 	// The snooze duration picker overlay.
@@ -554,12 +666,14 @@ export function startDashboard(opts: DashboardOpts) {
 	function renderPanel(): void {
 		if (!panel) return
 		if (panel.mode === 'menu') {
-			const body = ['', ...MENU_ITEMS.map((it, idx) => {
+			const body: string[] = ['']
+			menuItems().forEach((it, idx) => {
+				if (it.sepBefore) body.push(`  ${C.rule}${'─'.repeat(Math.max(0, Math.min(40, cols() - 4)))}${reset}`)
 				const selected = idx === panel!.sel
 				const gutter = selected ? `${C.sel}${bold}❯ ${reset}` : '  '
-				return `${gutter}${selected ? bold : C.label}[${it.key}]  ${it.label}${reset}`
-			})]
-			return blitFrame(`${bold}menu${reset}`, body, `${C.muted}↑/↓ or a/c/w/t/n · enter · esc${reset}`)
+				body.push(`${gutter}${selected ? bold : C.label}[${it.key}]  ${it.label}${reset}`)
+			})
+			return blitFrame(`${bold}menu${reset}`, body, `${C.muted}↑/↓ or v/l/a/c/w/t/n · enter · esc${reset}`)
 		}
 		if (panel.mode === 'pick') {
 			if (!panel.pickFiles.length) return blitFrame(`${bold}new label${reset}  ${C.muted}pick a .dk file${reset}`, ['', `  ${C.muted}(no .dk files in control dir)${reset}`], `${C.muted}esc to close${reset}`)
@@ -569,6 +683,10 @@ export function startDashboard(opts: DashboardOpts) {
 				return `${gutter}${selected ? bold : C.label}${basename(f)}${reset}`
 			})]
 			return blitFrame(`${bold}new label${reset}  ${C.muted}pick a .dk file${reset}`, body, `${C.muted}↑/↓ · enter · esc${reset}`)
+		}
+		if (panel.mode === 'spawning') {
+			const spin = `${C.exec}${SPINNER[spinnerFrame % SPINNER.length]}${reset}`
+			return blitFrame(`${bold}new label${reset}  ${C.muted}in ${basename(panel.inputFile)}${reset}`, ['', `  ${spin} ${C.label}${panel.inputText}${reset}  ${C.muted}· spawning…${reset}`], `${C.muted}esc${reset}`)
 		}
 		// input
 		blitFrame(`${bold}new label${reset}  ${C.muted}in ${basename(panel.inputFile)}${reset}`, ['', `  ${panel.inputText}${C.sel}█${reset}`], `${C.muted}type a label · enter · esc${reset}`)
@@ -621,6 +739,15 @@ export function startDashboard(opts: DashboardOpts) {
 	function focusSelected(): void {
 		const l = flat[sel]
 		if (!l) return
+		// A sleeping lane: wake it (strip the `?`) and reveal it — enter on a slept session brings it back.
+		if (l.asleep) {
+			if (pausedBlocks(`waking ${laneName(l)}`)) return
+			toggleSleep(l)
+			store.clearSleepSnooze(dismissKey(l))
+			revealLaneHeader(l)
+			emit(`focus: ${laneName(l)} was asleep — waking + revealing it`)
+			return refresh()
+		}
 		// A live session we can switch to directly. One whose tmux was reaped (a fully-[DONE] lane)
 		// has nothing to switch to, so bang its header instead: the supervisor spawns it (--resuming
 		// the kept conversation) and reveals it on the next tick.
@@ -695,6 +822,25 @@ export function startDashboard(opts: DashboardOpts) {
 	function openSelected(): void {
 		const l = flat[sel]
 		if (l) openInEditor(l.file, l.line)
+	}
+
+	// Open the selected lane's GitHub PR in the browser: `gh pr view --web` in the lane's repo/worktree
+	// dir, which resolves the PR for that dir's current branch. stderr is surfaced so a dir with no PR
+	// (or no `gh`) reports instead of silently doing nothing.
+	function openPrSelected(): void {
+		const l = flat[sel]
+		if (!l) return
+		if (!l.dir) return emit(`pr: ${laneName(l)} has no directory`)
+		try {
+			const child = spawn('gh', ['pr', 'view', '--web'], { cwd: l.dir, stdio: ['ignore', 'ignore', 'pipe'] })
+			let err = ''
+			child.stderr?.on('data', (d) => (err += d))
+			child.on('error', (e) => emit(`pr: gh failed — ${e.message}`))
+			child.on('close', (code) => code && emit(`pr: ${laneName(l)} — ${err.trim() || 'gh pr view failed'}`))
+			emit(`pr: opening ${laneName(l)}'s PR in the browser`)
+		} catch (e) {
+			emit(`pr: gh failed — ${(e as Error).message}`)
+		}
 	}
 
 	// Force a refresh-now on the selected lane's `&name` widgets (prepend `!`); the supervisor reruns
@@ -773,44 +919,68 @@ export function startDashboard(opts: DashboardOpts) {
 
 	// Open a `.dk`/config file in the editor — Sublime Text by default (`subl <file>[:line]`);
 	// override with $DUCKIES_EDITOR (a command receiving the `<file>[:line]` target as final arg).
-	function openInEditor(file: string, line?: number): void {
+	function openInEditor(file: string, line?: number, background = false): void {
 		try {
 			mkdirSync(dirname(file), { recursive: true })
 		} catch {}
 		const target = line ? `${file}:${line}` : file
 		const override = process.env.DUCKIES_EDITOR
-		const [cmd, ...args] = override ? override.split(/\s+/) : ['subl']
+		// `background` (autofocus): reveal the location without bringing the editor to the foreground, so
+		// the user stays on the terminal/dashboard. Only the default `subl` supports it (`-b`); a custom
+		// DUCKIES_EDITOR is launched as-is.
+		const [cmd, ...args] = override ? override.split(/\s+/) : ['subl', ...(background ? ['-b'] : [])]
 		const launch = () => spawn(cmd, [...args, target], { detached: true, stdio: 'ignore' }).unref()
 		try {
 			launch()
 			// Sublime activates asynchronously: when it isn't already frontmost the goto-line runs
-			// before the view is focused, so the caret doesn't move (you'd have to press again).
-			// Re-issue once it's up so the jump lands on the first press.
-			if (!override && line) setTimeout(launch, 150)
+			// before the view is focused, so the caret doesn't move (you'd have to press again). A cold
+			// Sublime can take several hundred ms to come up, so re-issue a few times with growing delays
+			// so the jump still lands on the first press whether it was already open or launching fresh.
+			if (!override && line) for (const ms of [150, 400, 800]) setTimeout(launch, ms)
 		} catch (e) {
 			emit(`WARN editor ${cmd} failed: ${(e as Error).message}`)
 		}
 	}
 
 	// ── the `m` menu ──
-	const MENU_ITEMS: { key: string; label: string; file: (() => string) | null }[] = [
-		{ key: 'a', label: 'Edit aliases', file: () => opts.configFiles.aliases },
-		{ key: 'c', label: 'Edit macros', file: () => opts.configFiles.macros },
-		{ key: 'w', label: 'Edit widgets', file: () => opts.configFiles.widgets },
-		{ key: 't', label: 'Edit templates', file: () => opts.configFiles.templates },
-		{ key: 'n', label: 'New label…', file: null },
-	]
+	// View toggles up top (reveal the hidden DISMISSED/SNOOZED sections and the log strip), a separator,
+	// then the config-file editors and New label. Labels flip Show/Hide with current state, so it's
+	// rebuilt on each open rather than held static.
+	interface MenuItem {
+		key: string
+		label: string
+		sepBefore?: boolean
+		activate: () => void
+	}
+	function menuItems(): MenuItem[] {
+		const toggle = (fn: () => void): (() => void) => () => {
+			fn()
+			panel = null
+			rebuild()
+			render()
+		}
+		const edit = (file: string): (() => void) => () => {
+			openInEditor(file)
+			panel = null
+			render()
+		}
+		return [
+			{ key: 'v', label: `${showInactive ? 'Hide' : 'Show'} inactive`, activate: toggle(() => (showInactive = !showInactive)) },
+			{ key: 'l', label: `${showLog ? 'Hide' : 'Show'} log strip`, activate: toggle(() => (showLog = !showLog)) },
+			{ key: 'a', label: 'Edit aliases', sepBefore: true, activate: edit(opts.configFiles.aliases) },
+			{ key: 'c', label: 'Edit macros', activate: edit(opts.configFiles.macros) },
+			{ key: 'w', label: 'Edit widgets', activate: edit(opts.configFiles.widgets) },
+			{ key: 't', label: 'Edit templates', activate: edit(opts.configFiles.templates) },
+			{ key: 'n', label: 'New label…', activate: () => {
+				panel = { mode: 'pick', sel: 0, pickFiles: opts.controlFiles(), inputFile: '', inputText: '' }
+				render()
+			} },
+		]
+	}
 
 	function activatePanel(i: number): void {
-		const it = MENU_ITEMS[i]
 		if (!panel) return
-		if (it.file === null) {
-			panel = { mode: 'pick', sel: 0, pickFiles: opts.controlFiles(), inputFile: '', inputText: '' }
-			return render()
-		}
-		openInEditor(it.file())
-		panel = null
-		render()
+		menuItems()[i]?.activate()
 	}
 
 	function commitInput(): void {
@@ -844,7 +1014,10 @@ export function startDashboard(opts: DashboardOpts) {
 		writeFileSync(tmp, appendLabel(content, `!${label}`))
 		renameSync(tmp, panel.inputFile)
 		emit(`menu: added ${label} to ${basename(panel.inputFile)} — spawning + revealing its claude window`)
-		panel = null
+		// Hold a spinner up until the supervisor spawns the session (its tmux appears in `live`) and
+		// switches focus to it — it's about to take over the screen, so bridge the gap.
+		panel = { mode: 'spawning', sel: 0, pickFiles: [], inputFile: panel.inputFile, inputText: label }
+		spawnDeadline = now() + 15000
 		render()
 	}
 
@@ -887,12 +1060,14 @@ export function startDashboard(opts: DashboardOpts) {
 			panel = null
 			return render()
 		}
+		if (panel.mode === 'spawning') return
 		if (panel.mode === 'menu') {
-			if (k === 'Up') panel.sel = (panel.sel - 1 + MENU_ITEMS.length) % MENU_ITEMS.length
-			else if (k === 'Down') panel.sel = (panel.sel + 1) % MENU_ITEMS.length
+			const items = menuItems()
+			if (k === 'Up') panel.sel = (panel.sel - 1 + items.length) % items.length
+			else if (k === 'Down') panel.sel = (panel.sel + 1) % items.length
 			else if (k === 'Enter') return activatePanel(panel.sel)
 			else {
-				const i = MENU_ITEMS.findIndex((it) => it.key === k)
+				const i = items.findIndex((it) => it.key === k)
 				if (i >= 0) return activatePanel(i)
 				return
 			}
@@ -939,6 +1114,13 @@ export function startDashboard(opts: DashboardOpts) {
 		if (panel) return handlePanelKey(k)
 		if (filtering) return handleFilterKey(k)
 		if (k === 'C-c') return quit()
+		if (help) {
+			if (k === '?' || k === 'q' || k === 'Esc') {
+				help = false
+				return render()
+			}
+			return
+		}
 		if (logFull) {
 			if (k === 'Tab' || k === 'q' || k === 'Esc') {
 				logFull = false
@@ -963,6 +1145,10 @@ export function startDashboard(opts: DashboardOpts) {
 			return
 		}
 		if (k === 'q') return quit()
+		if (k === '?') {
+			help = true
+			return render()
+		}
 		if (k === 'Tab') {
 			logFull = true
 			return render()
@@ -983,7 +1169,22 @@ export function startDashboard(opts: DashboardOpts) {
 		if (k === 'D') return void markDoneSelected()
 		if (k === 'z') return sleepSelected()
 		if (k === 'h') return openSelected()
+		if (k === 'p') return openPrSelected()
 		if (k === 'P') return togglePause()
+		if (k === 'f') {
+			autofocus = !autofocus
+			if (autofocus) {
+				// Enabling: reveal the highlighted lane in the editor right away, but in the background so
+				// focus stays on the terminal; syncAutofocus then takes over as you move.
+				const l = flat[sel]
+				if (l) {
+					openInEditor(l.file, l.line, true)
+					lastAutofocusId = l.id
+				} else lastAutofocusId = null
+			}
+			emit(`autofocus ${autofocus ? 'on — opening the selected lane in the editor as you move' : 'off'}`)
+			return render() // render() runs syncAutofocus()
+		}
 		if (k === 'R') return reloadSelected()
 		if (k === 'w') {
 			showWidgets = !showWidgets
@@ -1036,6 +1237,9 @@ export function startDashboard(opts: DashboardOpts) {
 			.liveSessions()
 			.then((set) => {
 				live = set
+				// Drop the spawning spinner once its session is live (focus is shifting there) or the
+				// backstop deadline passed.
+				if (panel?.mode === 'spawning' && (live.has(panel.inputText) || now() >= spawnDeadline)) panel = null
 				scheduleRender()
 			})
 			.catch(() => {})
@@ -1050,8 +1254,9 @@ export function startDashboard(opts: DashboardOpts) {
 		// no overlay/log is up.
 		const anyReloading = (): boolean => lanes.some((l) => l.widgets.some((w) => w.pending))
 		timers.push(setInterval(() => {
-		if (snooze || confirm || panel || logFull) return
-		if (!sections().executing.length && !anyReloading()) return
+		if (snooze || confirm || logFull || help) return
+		if (panel && panel.mode !== 'spawning') return
+		if (panel?.mode !== 'spawning' && !sections().executing.length && !anyReloading()) return
 		spinnerFrame++
 		render()
 	}, SPINNER_MS))
