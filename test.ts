@@ -1,5 +1,5 @@
 #!/usr/bin/env tsx
-import { aliasWorktree, applyOps, backgroundWorktreeJob, buildDuckiesOps, buildOps, buildWidgetOps, dropDuringAttention, expandTemplates, expandTrim, frontierWindow, hasPendingInput, isSyntheticPrompt, laneCmdInFlight, lanesToReap, macroSteps, mergeSessions, paneBackgroundRunning, parse, planCapture, planQueue, reapTargets, resetLaneFrontier, resumeFlag, slashEcho, staleResumeLabels, stripAnsi, vacatedSessions, vacateOps, widgetOutput, widgetOutputLines, type Widgets } from './duckies'
+import { aliasWorktree, applyOps, attachedFrom, backgroundWorktreeJob, buildDuckiesOps, buildOps, buildWidgetOps, dropDuringAttention, expandTemplates, expandTrim, frontierWindow, hasPendingInput, isSyntheticPrompt, laneCmdInFlight, lanesToReap, macroSteps, mergeSessions, paneBackgroundRunning, parse, planCapture, planQueue, reapTargets, resetLaneFrontier, resumeFlag, slashEcho, staleResumeLabels, stripAnsi, vacatedSessions, vacateOps, widgetOutput, widgetOutputLines, type Widgets } from './duckies'
 import { compileSession, merge3, nearestIndex, planSessionWriteback, toLines, viewBlocks } from './tui'
 import { appendLabel, colorizeLog } from './duckies-menu'
 import { clearLane, dismissKey, markLaneDone, readLanes, reloadLaneWidgets, revealLaneHeader, sleepHeader, Store, toggleSleep } from './duckies-notify'
@@ -1631,6 +1631,7 @@ check(
 	const bare = parse('scratch\n')
 	check('a bare live session is vacated', vacatedSessions(bare.sessions, new Set(['scratch'])).all.size === 1)
 	check('a bare live session a client is viewing is spared', vacatedSessions(bare.sessions, new Set(['scratch']), new Set(['scratch'])).all.size === 0)
+	check('a client on a session grouped with a lane is viewing that lane', [...attachedFrom('tsh1-0\t__scratch\n__app\t\n')].sort().join() === 'app,scratch')
 
 	// stripAnsi drops SGR colors and OSC 8 hyperlinks (real ghprs output) but keeps the visible
 	// text, the link label, and UTF-8 glyphs — so widget output renders in a plain text editor.

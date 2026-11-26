@@ -136,6 +136,8 @@ const TICK_MS = 1000
 const WATCH_MS = process.env.DUCKIES_WATCH_MS !== undefined ? Number(process.env.DUCKIES_WATCH_MS) : 40
 // Grace period for a freshly launched claude to boot before we send its first prompt.
 const READY_MS = Number(process.env.DUCKIES_READY_MS) || 6000
+// How long a freshly spawned session is spared vacate-reaping while its viewer attaches.
+const SPAWN_GRACE_MS = Number(process.env.DUCKIES_SPAWN_GRACE_MS) || 30000
 const DRY = process.argv.includes('--dry-run')
 
 // Set once the interactive dashboard is started (real run in a TTY). Until then — and in dry-run or
@@ -1759,15 +1761,19 @@ async function listTmux(): Promise<Set<string>> {
 
 // Labels a tmux client is currently attached to (a session you're looking at). vacatedSessions never
 // reaps one of these, so a freshly created empty session (a menu-added `!label` with no queue yet)
-// survives while you're in it — and is cleaned up only once you switch away still-empty.
-async function attachedLabels(): Promise<Set<string>> {
-	const r = await $({ nothrow: true, quiet: true })`tmux list-clients -F '#{client_session}'`
+// survives while you're in it — and is cleaned up only once you switch away still-empty. A client
+// on a session grouped with a lane's (how an app like Tenstoryhat shows one pane without moving the
+// lane's own clients) is looking at that lane too: the group is named after the lane's session.
+export function attachedFrom(clients: string): Set<string> {
 	const out = new Set<string>()
-	for (const line of r.stdout.split('\n')) {
-		const n = line.trim()
-		if (n.startsWith(PREFIX)) out.add(n.slice(PREFIX.length))
+	for (const line of clients.split('\n')) {
+		for (const n of line.trim().split('\t')) if (n.startsWith(PREFIX)) out.add(n.slice(PREFIX.length))
 	}
 	return out
+}
+async function attachedLabels(): Promise<Set<string>> {
+	const r = await $({ nothrow: true, quiet: true })`tmux list-clients -F ${'#{client_session}\t#{session_group}'}`
+	return attachedFrom(r.stdout)
 }
 
 // Each lane has a claude window (prompts) and a shell window (`$command`s). We tag each
@@ -3516,6 +3522,9 @@ async function tick(rt: Rt) {
 	// Queried after the reveal pass above, so a session we just switched the client to reads as
 	// attached and is spared reaping (don't tear down what you're looking at).
 	const attached = await attachedLabels()
+	// A just-spawned session counts as looked at for a grace too: whoever asked for it (a `!`
+	// header from an app that attaches its own tmux client) needs a moment to get there.
+	for (const [label, e] of Object.entries(rt)) if (e.startedAt && Date.now() - e.startedAt < SPAWN_GRACE_MS) attached.add(label)
 	for (const c of controls) {
 		const { tops, all } = vacatedSessions(c.sessions, live, attached)
 		const ops = [...buildOps(c.sessions, all), ...buildDuckiesOps(c.duckies), ...vacateOps(tops, c.lines), ...(captureOps.get(c.path) ?? []), ...(widgetOpsByPath.get(c.path) ?? [])]
