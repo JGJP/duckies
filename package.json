@@ -29,6 +29,7 @@
 	"scripts": {
 		"start": "tsx duckies-run.ts",
 		"restart": "tsc --noEmit && tsx duckies-restart.ts",
+		"install-launchd": "sh duckies-launchd.sh",
 		"duckies": "tsx tui.ts",
 		"dry-run": "tsx duckies.ts --dry-run",
 		"setup": "tsx setup.ts",
