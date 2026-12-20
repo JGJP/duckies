@@ -4,7 +4,7 @@
 	"description": "Syntax highlighting for duckies .dk control files",
 	"version": "0.1.0",
 	"publisher": "duckies",
-	"license": "MIT",
+	"license": "SEE LICENSE IN ../../LICENSE",
 	"engines": {
 		"vscode": "^1.75.0"
 	},

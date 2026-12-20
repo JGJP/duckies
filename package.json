@@ -2,7 +2,7 @@
 	"name": "duckies",
 	"version": "1.0.0",
 	"description": "Run and control many interactive Claude Code instances in tmux through plain-text .dk files.",
-	"license": "MIT",
+	"license": "SEE LICENSE IN LICENSE",
 	"author": "J Garcia",
 	"type": "module",
 	"repository": {
